@@ -266,20 +266,22 @@ fn random_nonce_payload() -> Vec<u8> {
     payload
 }
 
+/// Test-only responder, shared with the transport tests so a fake gateway can
+/// speak the same handshake the client expects.
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
 
     /// Drive both sides of the XX handshake with matching states so the
     /// initiator can be checked without a network peer.
-    struct Responder {
+    pub struct Responder {
         symmetric: SymmetricState,
         ephemeral: StaticSecret,
         initiator_ephemeral: Option<[u8; 32]>,
     }
 
     impl Responder {
-        fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 symmetric: SymmetricState::new(),
                 ephemeral: StaticSecret::from(rand::random::<[u8; 32]>()),
@@ -287,7 +289,7 @@ mod tests {
             }
         }
 
-        fn read_message1(&mut self, message: &[u8]) -> Vec<u8> {
+        pub fn read_message1(&mut self, message: &[u8]) -> Vec<u8> {
             let mut remote = [0u8; 32];
             remote.copy_from_slice(&message[..32]);
             self.symmetric.mix_hash(&remote);
@@ -302,7 +304,24 @@ mod tests {
             payload
         }
 
-        fn write_message2(&mut self) -> Vec<u8> {
+        /// Non-panicking variant for the fake gateway: a peer that is not our
+        /// client still has to be rejected cleanly instead of killing the test.
+        pub fn try_read_message1(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
+            if message.len() < 34 {
+                return Err("message1 too short".to_string());
+            }
+            let mut remote = [0u8; 32];
+            remote.copy_from_slice(&message[..32]);
+            self.symmetric.mix_hash(&remote);
+            self.initiator_ephemeral = Some(remote);
+            let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
+            if payload.len() != 34 {
+                return Err("message1 payload is not a 32-byte field".to_string());
+            }
+            Ok(payload)
+        }
+
+        pub fn write_message2(&mut self) -> Vec<u8> {
             let public = PublicKey::from(&self.ephemeral);
             let mut message = public.as_bytes().to_vec();
             self.symmetric.mix_hash(public.as_bytes());
@@ -320,7 +339,24 @@ mod tests {
             message
         }
 
-        fn read_message3(&mut self, message: &[u8]) {
+        /// Non-panicking message3 for the fake gateway, mirroring
+        /// `try_read_message1`.
+        pub fn try_read_message3(&mut self, message: &[u8]) -> Result<(), String> {
+            if message.len() < 48 {
+                return Err("message3 too short".to_string());
+            }
+            let remote_static = self.symmetric.decrypt_and_hash(&message[..48])?;
+            let shared = self.ephemeral.diffie_hellman(&{
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&remote_static);
+                PublicKey::from(key)
+            });
+            self.symmetric.mix_key(shared.as_bytes());
+            self.symmetric.decrypt_and_hash(&message[48..])?;
+            Ok(())
+        }
+
+        pub fn read_message3(&mut self, message: &[u8]) {
             let remote_static = self
                 .symmetric
                 .decrypt_and_hash(&message[..48])
@@ -340,12 +376,18 @@ mod tests {
             assert!(payload.is_empty());
         }
 
-        fn split(&mut self) -> (CipherState, CipherState) {
+        pub fn split(&mut self) -> (CipherState, CipherState) {
             // Responder's send cipher is the initiator's receive cipher.
             let (initiator_send, initiator_receive) = self.symmetric.split();
             (initiator_receive, initiator_send)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::Responder;
+    use super::*;
 
     #[test]
     fn full_handshake_agrees_on_keys() {
