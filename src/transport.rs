@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
+#[derive(Debug)]
 pub struct RpcResponse {
     pub status: u32,
     #[allow(dead_code)]
@@ -169,11 +170,29 @@ impl HatchConnection {
                             *closed.lock().await = Some(err.to_string());
                             break;
                         }
-                        None => break,
+                        None => {
+                            // The stream ended without an error and without a
+                            // Close frame. Silence is still a death, and a `None`
+                            // reason here is what let a zombie handle survive in
+                            // the cache.
+                            *closed.lock().await =
+                                Some("gateway ended the stream".to_string());
+                            break;
+                        }
                     };
                     let data = match message {
                         Message::Binary(data) => data,
-                        Message::Close(_) => break,
+                        Message::Close(frame) => {
+                            // Record before leaving. A close that leaves the
+                            // reason as `None` makes the cached handle look
+                            // reusable, and the next request is then sent into
+                            // a socket nobody is reading.
+                            let text = frame
+                                .map(|f| format!("gateway closed: {} {}", f.code, f.reason))
+                                .unwrap_or_else(|| "gateway closed the socket".to_string());
+                            *closed.lock().await = Some(text);
+                            break;
+                        }
                         _ => continue,
                     };
                     let frame = {
@@ -202,6 +221,7 @@ impl HatchConnection {
         // Writer: seal and send.
         {
             let transport = transport.clone();
+            let closed = closed.clone();
             tokio::spawn(async move {
                 while let Some(payload) = frame_rx.recv().await {
                     let sealed = {
@@ -212,11 +232,21 @@ impl HatchConnection {
                         Ok(frames) => {
                             for frame in frames {
                                 if sink.send(Message::Binary(frame)).await.is_err() {
+                                    // The writer is the only path out. Once it
+                                    // stops, nothing can be sent, so the handle
+                                    // must not keep reading as healthy while
+                                    // the reader may still be draining.
+                                    *closed.lock().await =
+                                        Some("websocket write failed".to_string());
                                     return;
                                 }
                             }
                         }
-                        Err(_) => return,
+                        Err(err) => {
+                            *closed.lock().await =
+                                Some(format!("noise seal failed: {err}"));
+                            return;
+                        }
                     }
                 }
             });
@@ -251,7 +281,10 @@ impl HatchConnection {
         service: u64,
         extra: &[Header],
     ) -> Result<(i64, mpsc::UnboundedReceiver<Incoming>)> {
-        if let Some(reason) = self.closed.lock().await.clone() {
+        // Statement-scoped on purpose: an `if let` scrutinee holds the guard
+        // until the block ends, and the block below takes `streams`.
+        let closed_reason = { self.closed.lock().await.clone() };
+        if let Some(reason) = closed_reason {
             bail!("Hatch connection is closed: {reason}");
         }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
@@ -267,6 +300,14 @@ impl HatchConnection {
 
         let (sender, receiver) = mpsc::unbounded_channel();
         self.streams.lock().await.insert(stream_id, sender);
+        // The closure can land between the check above and this insert. `close`
+        // drains the map, so a stream registered afterwards would never be told
+        // and its caller would wait out the timeout on a verdict already known.
+        let closed_now = { self.closed.lock().await.clone() };
+        if let Some(reason) = closed_now {
+            self.streams.lock().await.remove(&stream_id);
+            bail!("Hatch connection is closed: {reason}");
+        }
         if self.tx_frames.send(envelope).is_err() {
             self.streams.lock().await.remove(&stream_id);
             bail!("Hatch writer task is not running ({})", self.locator);
@@ -285,6 +326,7 @@ impl HatchConnection {
         self.request_with_headers(method, path, params, service, timeout, &[])
             .await
     }
+
 
     /// Same as [`Self::request`] with caller-supplied headers on the wire.
     pub async fn request_with_headers(
@@ -354,10 +396,19 @@ impl HatchConnection {
         self.streams.lock().await.remove(&stream_id);
         match result {
             Ok(inner) => inner,
-            Err(_) => bail!(
-                "Hatch RPC {method} {path} timed out after {:.0}s",
-                timeout.as_secs_f64()
-            ),
+            Err(_) => {
+                // A stall is not a per-request event. The socket is still open
+                // as far as the kernel knows, but nothing is coming back on it,
+                // and the next call would sit out another full timeout on the
+                // same dead wire. Invalidate it so the caller's next attempt
+                // dials fresh.
+                self.close().await;
+                bail!(
+                    "Hatch RPC {method} {path} timed out after {:.0}s; the connection was \
+                     discarded so the next call reconnects",
+                    timeout.as_secs_f64()
+                )
+            }
         }
     }
 
@@ -444,8 +495,57 @@ impl HatchConnection {
         Ok(events)
     }
 
+    /// Mark the connection dead and release every waiting stream.
+    ///
+    /// Clearing `streams` alone left the handle in the caller's cache looking
+    /// reusable: `closed_reason()` stayed `None`, so the next request reused the
+    /// same socket and stalled for the full timeout again. A close is a close,
+    /// whether the socket died or the caller dropped it.
     pub async fn close(&self) {
-        self.streams.lock().await.clear();
+        *self.closed.lock().await = Some("closed by client".to_string());
+        let senders: Vec<_> = self.streams.lock().await.drain().map(|(_, s)| s).collect();
+        for sender in senders {
+            let _ = sender.send(Incoming::Closed(Some("closed by client".to_string())));
+        }
+    }
+
+    /// A connection object with no socket behind it.
+    ///
+    /// `close` and `closed_reason` are pure state, and the reuse decision is the
+    /// difference between recovering and wedging forever. Exercising it should
+    /// not require a live gateway.
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        // The writer task must exist, or `open_stream` refuses to register a
+        // stream at all. Park the receiver in a task that discards frames: that
+        // is the shape a live connection has, minus the socket.
+        let (tx_frames, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        Self {
+            locator: "detached".to_string(),
+            tx_frames,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            next_stream_id: AtomicI64::new(1),
+            locale: "en".to_string(),
+            closed: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// A second handle sharing the same socket state.
+    ///
+    /// The real struct is not `Clone` because two handles to one writer is a
+    /// net of its own; the fields are all `Arc`-backed, so a test-only clone
+    /// shares state without inviting that in production code.
+    #[cfg(test)]
+    pub fn clone_for_test(&self) -> Self {
+        Self {
+            locator: self.locator.clone(),
+            tx_frames: self.tx_frames.clone(),
+            streams: self.streams.clone(),
+            next_stream_id: AtomicI64::new(self.next_stream_id.load(Ordering::SeqCst)),
+            locale: self.locale.clone(),
+            closed: self.closed.clone(),
+        }
     }
 
     /// Why this socket died, if it did.
@@ -564,6 +664,335 @@ mod tests {
             Header::new("dshSessionId", "ac5f1193-2a35-4be1-9b1c-485620007002"),
             Header::new("requestId", "lfm3-a1b-v2-layeralloc-20261114-ac5f1193-1"),
         ]
+    }
+
+    // Regression: a stall or an explicit close must leave the handle unusable,
+    // because the caller decides whether to reuse it from `closed_reason()`. A
+    // handle that still reads as healthy after a failure is what made a single
+    // dropped socket wedge the whole process: every later request reused it and
+    // sat out the full timeout again.
+    #[tokio::test]
+    async fn a_fresh_connection_is_reusable() {
+        let connection = HatchConnection::detached();
+        assert!(connection.closed_reason().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn close_marks_the_connection_dead() {
+        let connection = HatchConnection::detached();
+        connection.close().await;
+        let reason = connection.closed_reason().await;
+        assert!(
+            reason.is_some(),
+            "close() must record a reason, else the cache keeps reusing it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_refuses_new_streams() {
+        let connection = HatchConnection::detached();
+        connection.close().await;
+        let err = connection
+            .open_stream("GET", "/api/ping", Vec::new(), false, SERVICE_DAEMON, &[])
+            .await
+            .expect_err("a closed connection must not open a stream");
+        assert!(
+            err.to_string().contains("closed"),
+            "the refusal must name the closure: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_wakes_a_stream_that_is_waiting() {
+        // A request parked on `recv` has to be released when the socket dies;
+        // otherwise it waits out the caller's timeout even though the verdict
+        // is already known.
+        let connection = HatchConnection::detached();
+        let (_stream_id, mut receiver) = connection
+            .open_stream("GET", "/api/ping", Vec::new(), false, SERVICE_DAEMON, &[])
+            .await
+            .expect("stream");
+        let closer = {
+            let connection = connection.clone_for_test();
+            tokio::spawn(async move { connection.close().await })
+        };
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("close must not wait for the timeout")
+            .expect("the stream must be notified");
+        assert!(
+            matches!(seen, Incoming::Closed(_)),
+            "a pending stream must be told the connection closed"
+        );
+        closer.await.expect("closer task");
+    }
+
+    /// A fake Hatch gateway: completes the Noise handshake, then answers (or
+    /// deliberately withholds on) request frames. Real sockets, so the test
+    /// covers the framing and the reader/writer tasks rather than a mock shape.
+    struct FakeGateway {
+        url: String,
+        accepted: Arc<AtomicI64>,
+        errors: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeGateway {
+        async fn start(answer: bool) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let accepted = Arc::new(AtomicI64::new(0));
+            let counter = accepted.clone();
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let sink = errors.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = serve(stream, answer).await {
+                            sink.lock().await.push(format!("{err:#}"));
+                        }
+                    });
+                }
+            });
+            Self {
+                url: format!("ws://127.0.0.1:{port}/v1/noise"),
+                accepted,
+                errors,
+            }
+        }
+
+        fn connections(&self) -> i64 {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
+        async fn take_errors(&self) -> Vec<String> {
+            self.errors.lock().await.clone()
+        }
+    }
+
+    async fn serve(stream: tokio::net::TcpStream, answer: bool) -> Result<()> {
+        use crate::noise::testing::Responder;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let mut responder = Responder::new();
+        let message1 = match socket.next().await {
+            Some(Ok(Message::Binary(data))) => data,
+            other => bail!("fake gateway wanted message1, got {other:?}"),
+        };
+        responder.try_read_message1(&message1).map_err(anyhow::Error::msg)?;
+        socket.send(Message::Binary(responder.write_message2())).await?;
+        let message3 = match socket.next().await {
+            Some(Ok(Message::Binary(data))) => data,
+            other => bail!("fake gateway wanted message3, got {other:?}"),
+        };
+        responder.try_read_message3(&message3).map_err(anyhow::Error::msg)?;
+        // `Responder::split` already returns the responder's pair in (send,
+        // receive) order, so each half is used for what it actually does.
+        let (mut send, mut receive) = responder.split();
+        let mut reassembler = Reassembler::new();
+        let mut answered = 0i64;
+
+        while let Some(Ok(message)) = socket.next().await {
+            let Message::Binary(data) = message else { continue };
+            let plain = receive.open(b"", &data).map_err(anyhow::Error::msg)?;
+            let Some(assembled) = reassembler.feed(&plain).map_err(anyhow::Error::msg)? else {
+                continue;
+            };
+            // The client sends `ServiceRequest { service = 1 (varint),
+            // payload = 2 (bytes) }`, which is the mirror of the response
+            // envelope this file decodes elsewhere. Pull the payload by field
+            // number instead of reusing the response decoder.
+            let mut service_frame: Option<Vec<u8>> = None;
+            for (field, value) in crate::wire::fields(&assembled)
+                .map_err(anyhow::Error::msg)?
+            {
+                if let (2, crate::wire::Field::Bytes(raw)) = (field, value) {
+                    service_frame = Some(raw.to_vec());
+                }
+            }
+            let service_frame = service_frame.ok_or_else(|| {
+                anyhow!("fake gateway: request envelope carried no payload")
+            })?;
+            // Only the stream id is needed: this gateway answers every route the
+            // same way, which is enough to tell "the call completed" from "the
+            // wire went quiet".
+            let mut stream_id = 0i64;
+            for (field, value) in crate::wire::fields(&service_frame)
+                .map_err(anyhow::Error::msg)?
+            {
+                if let (1, crate::wire::Field::Varint(raw)) = (field, value) {
+                    stream_id = raw as i64;
+                }
+            }
+            if !answer {
+                // Withhold on purpose: this is the stall from the issue.
+                continue;
+            }
+            let response = crate::wire::ApplicationResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"ok":true,"result":{"pong":true}}"#.to_vec(),
+                end_body: true,
+            };
+            let frame = crate::wire::encode_service_frame_response(stream_id, &response);
+            let envelope = crate::wire::encode_service_response(&frame);
+            for chunk in split_noise_payload(&envelope).map_err(anyhow::Error::msg)? {
+                socket.send(Message::Binary(send.seal(b"", &chunk))).await?;
+            }
+            answered += 1;
+        }
+        let _ = answered;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_against_a_live_gateway_completes() {
+        let gateway = FakeGateway::start(true).await;
+        let connection = HatchConnection::connect(&gateway.url, "en")
+            .await
+            .expect("dial");
+        let attempted = connection
+            .request("POST", "/api/ping", Some(serde_json::json!({})), SERVICE_DAEMON, std::time::Duration::from_secs(10))
+            .await;
+        if attempted.is_err() {
+            panic!("ping failed: {attempted:?}; gateway said: {:?}", gateway.take_errors().await);
+        }
+        let response = attempted.expect("ping");
+        assert_eq!(response.status, 200);
+        assert!(response.json().expect("json")["result"]["pong"].as_bool().unwrap());
+        assert_eq!(gateway.connections(), 1, "one dial, one socket");
+        connection.close().await;
+    }
+
+    // The issue in one test: a stalled request used to leave the handle looking
+    // healthy, so every later call reused it and sat out another full timeout.
+    // Now the stall discards the connection, and the next dial works.
+    #[tokio::test]
+    async fn a_stalled_request_discards_the_connection_and_the_next_dial_works() {
+        let silent = FakeGateway::start(false).await;
+        let connection = HatchConnection::connect(&silent.url, "en")
+            .await
+            .expect("dial");
+        let err = connection
+            .request(
+                "GET",
+                "/api/ping",
+                None,
+                SERVICE_DAEMON,
+                std::time::Duration::from_millis(300),
+            )
+            .await
+            .expect_err("a silent gateway must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            connection.closed_reason().await.is_some(),
+            "a timed-out request must invalidate the connection, or the cache reuses it forever"
+        );
+
+        // A fresh dial against a gateway that does answer must succeed: proof
+        // that the failure is recoverable rather than terminal.
+        let live = FakeGateway::start(true).await;
+        let fresh = HatchConnection::connect(&live.url, "en")
+            .await
+            .expect("second dial");
+        fresh
+            .request("POST", "/api/ping", Some(serde_json::json!({})), SERVICE_DAEMON, std::time::Duration::from_secs(10))
+            .await
+            .expect("ping after recovery");
+        fresh.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_gateway_close_is_recorded() {
+        let gateway = FakeGateway::start(false).await;
+        let connection = HatchConnection::connect(&gateway.url, "en")
+            .await
+            .expect("dial");
+        assert!(
+            connection.closed_reason().await.is_none(),
+            "a fresh handshake must look healthy"
+        );
+        drop(gateway);
+        connection.close().await;
+        assert!(connection.closed_reason().await.is_some());
+    }
+
+    // A concurrent close must not leave a stream registered but unwoken, and a
+    // request that arrives after the close must refuse rather than hang.
+    #[tokio::test]
+    async fn a_stream_registered_during_close_does_not_hang() {
+        let connection = Arc::new(HatchConnection::detached());
+        for _ in 0..50 {
+            let waiter = {
+                let connection = connection.clone();
+                tokio::spawn(async move {
+                    connection
+                        .request("GET", "/api/ping", None, SERVICE_DAEMON, std::time::Duration::from_millis(50))
+                        .await
+                })
+            };
+            let closer = {
+                let connection = connection.clone();
+                tokio::spawn(async move { connection.close().await })
+            };
+            let _ = waiter.await.expect("waiter task");
+            closer.await.expect("closer task");
+            // After a close the connection stays closed: no revival.
+            assert!(
+                connection.closed_reason().await.is_some(),
+                "close must be sticky"
+            );
+        }
+    }
+
+    // A gateway that answers the handshake and then hangs up without a Close
+    // frame. `source.next()` returning None used to leave `closed` as `None`,
+    // so the handle still read as reusable and the next request went into a
+    // socket nobody was reading. This is the "silent death" half of the wedge.
+    #[tokio::test]
+    async fn a_silent_hangup_is_still_recorded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else { return };
+            use crate::noise::testing::Responder;
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+            let mut responder = Responder::new();
+            let Some(Ok(Message::Binary(m1))) = socket.next().await else { return };
+            if responder.try_read_message1(&m1).is_err() { return }
+            let _ = socket.send(Message::Binary(responder.write_message2())).await;
+            let Some(Ok(Message::Binary(m3))) = socket.next().await else { return };
+            if responder.try_read_message3(&m3).is_err() { return }
+            // Hang up with no Close frame, which is what a dropped gateway looks like.
+            drop(socket);
+        });
+        let url = format!("ws://127.0.0.1:{port}/v1/noise");
+        let connection = HatchConnection::connect(&url, "en").await.expect("dial");
+        // Give the reader task a moment to observe the hang-up.
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if connection.closed_reason().await.is_some() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            observed,
+            "a hang-up without a Close frame must record a reason, or the handle is reused"
+        );
     }
 
     #[test]

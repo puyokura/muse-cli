@@ -21,7 +21,20 @@ pub const CHAT_CAPABILITIES: [&str; 4] = [
     "custom_reactions_facebook_thumbs_up_v1",
 ];
 
-const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Per-request ceiling on the Noise channel.
+///
+/// Kept below the 60 s every MCP client uses, so a stalled route surfaces here
+/// as a named error before the client gives up. Letting the two coincide means
+/// the caller always sees a bare "Request timed out" and never learns whether
+/// the gateway stalled, the socket died, or authentication broke.
+const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The ceiling an MCP client applies to one call. A request that outlives this
+/// is reported by the client, not by us, and its cause is lost. Test-only: the
+/// production code never needs this number, only the assertion that
+/// `RPC_TIMEOUT` stays under it.
+#[cfg(test)]
+const CLIENT_TIMEOUT_SECS: u64 = 60;
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 pub const UPLOAD_CHUNK_SIZE: usize = 512 * 1024;
 
@@ -151,6 +164,52 @@ mod tests {
     // Regression: a closed connection used to be cached and handed out again,
     // so every later call in the process failed with "connection is closed"
     // even though a fresh dial would have worked.
+    // Regression for the wedge: `connect` used to lock the cache in an `if let`
+    // scrutinee and then re-lock inside the block to evict a dead handle. The
+    // guard is held until the block ends, so the second lock never returned and
+    // the process stalled forever on the first stale connection. The eviction is
+    // now a separate step, and this test only completes if no guard outlives it.
+    #[tokio::test]
+    async fn evicting_a_dead_connection_does_not_deadlock() {
+        let client = MuseClient::new(std::path::PathBuf::from("unused.json")).expect("client");
+        let dead = Arc::new(crate::transport::HatchConnection::detached());
+        dead.close().await;
+        *client.connection.lock().await = Some(dead.clone());
+
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.reusable_cached(),
+        )
+        .await;
+        let result = waited.expect("eviction must not wait on a guard it already holds");
+        assert!(result.is_none(), "a dead handle must not be handed back");
+        assert!(
+            client.connection.lock().await.is_none(),
+            "the dead handle must be evicted from the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_connection_is_handed_back_unchanged() {
+        let client = MuseClient::new(std::path::PathBuf::from("unused.json")).expect("client");
+        let live = Arc::new(crate::transport::HatchConnection::detached());
+        *client.connection.lock().await = Some(live.clone());
+        let reused = client.reusable_cached().await.expect("live handle");
+        assert!(Arc::ptr_eq(&reused, &live), "the cached handle must be reused");
+    }
+
+    #[test]
+    fn the_request_timeout_fires_before_the_client_gives_up() {
+        // Regression: at 60 s the internal timeout raced the client's own, so
+        // the cause of a stall never reached the caller.
+        assert!(
+            RPC_TIMEOUT.as_secs() < CLIENT_TIMEOUT_SECS,
+            "RPC_TIMEOUT {}s must stay under the client's {}s",
+            RPC_TIMEOUT.as_secs(),
+            CLIENT_TIMEOUT_SECS
+        );
+    }
+
     #[test]
     fn a_closed_connection_is_not_reusable() {
         assert!(is_reusable(None), "a live socket can serve another request");
@@ -238,7 +297,6 @@ mod tests {
 
     #[test]
     fn an_image_flag_refuses_a_non_image() {
-        use std::path::PathBuf;
         let dir = std::env::temp_dir().join("muse-mime-test");
         std::fs::create_dir_all(&dir).expect("temp dir");
         let txt = dir.join("note.txt");
@@ -252,7 +310,6 @@ mod tests {
 
     #[test]
     fn a_file_flag_accepts_any_extension() {
-        use std::path::PathBuf;
         let dir = std::env::temp_dir().join("muse-mime-test-file");
         std::fs::create_dir_all(&dir).expect("temp dir");
         let bin = dir.join("blob.zzz");
@@ -266,7 +323,6 @@ mod tests {
 
     #[test]
     fn attachment_limits_are_enforced() {
-        use std::path::PathBuf;
         assert!(IMAGE_LIMIT < FILE_LIMIT, "files should allow more than images");
         let dir = std::env::temp_dir().join("muse-mime-test-big");
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -449,21 +505,8 @@ impl MuseClient {
     /// "connection is closed" and never recovers, because nothing reconnects:
     /// the reuse check has to throw the dead handle away and dial again.
     pub async fn connect(&self) -> Result<Arc<HatchConnection>> {
-        if let Some(existing) = self.connection.lock().await.clone() {
-            if is_reusable(existing.closed_reason().await.as_deref()) {
-                return Ok(existing);
-            }
-            // Dead socket: drop it and fall through to a fresh dial.
-            // Resolve the reason before logging: an await inside the macro's
-            // argument list keeps its `Arguments` alive across the await, which
-            // makes the enclosing future non-Send and unspawnable.
-            let reason = existing.closed_reason().await;
-            tracing::info!(
-                target: "muse_mcp::noise",
-                reason = ?reason,
-                "dropping a closed Hatch connection and reconnecting"
-            );
-            self.connection.lock().await.take();
+        if let Some(existing) = self.reusable_cached().await {
+            return Ok(existing);
         }
         let mut http = self.http.lock().await;
         let bootstrap = http.bootstrap().await?;
@@ -475,6 +518,15 @@ impl MuseClient {
         // fail transiently (measured: the same shared ingress refused, then
         // accepted five seconds later), and a caller has no way to tell that
         // apart from "the VM is down".
+        //
+        // The candidates are logged with their host redacted: the URL carries a
+        // credential in its query, and the failure text is surfaced in MCP
+        // responses, which are conversation.
+        tracing::debug!(
+            target: "muse_mcp::noise",
+            candidates = candidates.len(),
+            "dialling Hatch candidates"
+        );
         let mut failures: Vec<String> = Vec::new();
         for round in 0..2 {
             if round > 0 {
@@ -493,12 +545,53 @@ impl MuseClient {
                 }
             }
         }
-        bail!("no Hatch gateway accepted the connection: {}", failures.join(" | "))
+        bail!(
+            "no Hatch gateway accepted the connection after {} candidates x 2 rounds: {}",
+            candidates.len(),
+            failures.join(" | ")
+        )
+    }
+
+    /// The cached connection if it can still serve a request, otherwise `None`.
+    ///
+    /// Every lock is released before the answer is acted on. Locking in an
+    /// `if let` scrutinee keeps the guard alive for the whole block, and the
+    /// block has to re-lock to evict the dead handle: that is a self-deadlock,
+    /// taken exactly when a socket has died, so the process stalls on the first
+    /// stale connection and never recovers.
+    async fn reusable_cached(&self) -> Option<Arc<HatchConnection>> {
+        let cached = { self.connection.lock().await.clone() };
+        let existing = cached?;
+        if is_reusable(existing.closed_reason().await.as_deref()) {
+            return Some(existing);
+        }
+        // Resolve the reason before logging: an await inside the macro's
+        // argument list keeps its `Arguments` alive across the await, which
+        // makes the enclosing future non-Send and unspawnable.
+        let reason = existing.closed_reason().await;
+        tracing::info!(
+            target: "muse_mcp::noise",
+            reason = ?reason,
+            "dropping a closed Hatch connection and reconnecting"
+        );
+        let stale = { self.connection.lock().await.take() };
+        if let Some(stale) = stale {
+            stale.close().await;
+        }
+        None
     }
 
     pub async fn disconnect(&self) {
-        if let Some(connection) = self.connection.lock().await.take() {
+        let dropped = { self.connection.lock().await.take() };
+        if let Some(connection) = dropped {
             connection.close().await;
+            // Report the closure for a process that is already dead: the HTTP
+            // side keeps answering, so silence here reads as "healthy" when the
+            // only broken half is the one nobody can see.
+            tracing::info!(
+                target: "muse_mcp::noise",
+                "closed the Hatch connection"
+            );
         }
     }
 
