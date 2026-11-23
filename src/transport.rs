@@ -434,7 +434,19 @@ impl HatchConnection {
             let incoming = match tokio::time::timeout(idle_timeout, receiver.recv()).await {
                 Ok(Some(incoming)) => incoming,
                 Ok(None) => break,
-                Err(_) => break,
+                Err(_) => {
+                    // An idle gap is the same failure mode as a stalled unary
+                    // request: the wire has gone quiet and will not recover by
+                    // itself. Without this, a relay would sit out every later
+                    // polling turn on a socket that never answers again.
+                    self.streams.lock().await.remove(&stream_id);
+                    self.close().await;
+                    bail!(
+                        "Hatch stream {path} went silent for {:.0}s; the connection was \
+                         discarded so the next call reconnects",
+                        idle_timeout.as_secs_f64()
+                    )
+                }
             };
             match incoming {
                 Incoming::Closed(reason) => {
@@ -992,6 +1004,32 @@ mod tests {
         assert!(
             observed,
             "a hang-up without a Close frame must record a reason, or the handle is reused"
+        );
+    }
+
+    // A stream that goes quiet must invalidate the connection, for the same
+    // reason a unary stall does: the relay polls history over this channel, and
+    // a silent socket would make every later poll wait out its own timeout.
+    #[tokio::test]
+    async fn a_silent_stream_discards_the_connection() {
+        let connection = HatchConnection::detached();
+        let err = connection
+            .stream_events(
+                "/chat/stream",
+                serde_json::json!({}),
+                std::time::Duration::from_millis(200),
+                8,
+                &[],
+            )
+            .await
+            .expect_err("an unanswered stream must not hang forever");
+        assert!(
+            err.to_string().contains("went silent"),
+            "the failure must name the stall: {err}"
+        );
+        assert!(
+            connection.closed_reason().await.is_some(),
+            "a silent stream must discard the connection, or every later poll stalls again"
         );
     }
 
