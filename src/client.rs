@@ -30,11 +30,11 @@ pub const CHAT_CAPABILITIES: [&str; 4] = [
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// The ceiling an MCP client applies to one call. A request that outlives this
-/// is reported by the client, not by us, and its cause is lost. Test-only: the
-/// production code never needs this number, only the assertion that
-/// `RPC_TIMEOUT` stays under it.
+/// is reported by the client, not by us, and its cause is lost — which is why
+/// `RPC_TIMEOUT` must stay strictly below it. Test-only: production code needs
+/// the margin, not the number.
 #[cfg(test)]
-const CLIENT_TIMEOUT_SECS: u64 = 60;
+const STRICTEST_CLIENT_TIMEOUT_SECS: u64 = 60;
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 pub const UPLOAD_CHUNK_SIZE: usize = 512 * 1024;
 
@@ -215,13 +215,18 @@ mod tests {
 
     #[test]
     fn the_request_timeout_fires_before_the_client_gives_up() {
-        // Regression: at 60 s the internal timeout raced the client's own, so
-        // the cause of a stall never reached the caller.
         assert!(
-            RPC_TIMEOUT.as_secs() < CLIENT_TIMEOUT_SECS,
-            "RPC_TIMEOUT {}s must stay under the client's {}s",
+            RPC_TIMEOUT.as_secs() < STRICTEST_CLIENT_TIMEOUT_SECS,
+            "RPC_TIMEOUT {}s must stay under the strictest client timeout {}s",
             RPC_TIMEOUT.as_secs(),
-            CLIENT_TIMEOUT_SECS
+            STRICTEST_CLIENT_TIMEOUT_SECS
+        );
+        // Bounded on both sides: a ceiling far below the client's would reject
+        // legitimate slow routes, so "smaller is better" is the wrong reading.
+        assert!(
+            RPC_TIMEOUT.as_secs() >= 30,
+            "RPC_TIMEOUT {}s is short enough to fail real routes",
+            RPC_TIMEOUT.as_secs()
         );
     }
 
@@ -589,9 +594,26 @@ impl MuseClient {
             reason = ?reason,
             "dropping a closed Hatch connection and reconnecting"
         );
-        let stale = { self.connection.lock().await.take() };
-        if let Some(stale) = stale {
-            stale.close().await;
+        // Evict only the handle that was judged dead. Another task can finish
+        // a dial and install a healthy socket while `closed_reason()` awaited,
+        // and an unconditional take would remove and close that fresh one: a
+        // socket this task never inspected, whose in-flight streams then abort.
+        let taken = { self.connection.lock().await.take() };
+        match taken {
+            Some(taken) if Arc::ptr_eq(&taken, &existing) => taken.close().await,
+            // Someone else replaced it (or removed it) in the meantime. Put a
+            // live handle back rather than stranding the caller with no cache.
+            Some(other) => {
+                if is_reusable(other.closed_reason().await.as_deref()) {
+                    let mut slot = self.connection.lock().await;
+                    if slot.is_none() {
+                        *slot = Some(other);
+                    }
+                } else {
+                    other.close().await;
+                }
+            }
+            None => {}
         }
         None
     }
@@ -1151,18 +1173,30 @@ impl MuseClient {
     pub async fn fs_write(&self, path: &str, data: &[u8], append: bool) -> Result<Value> {
         let normalized = normalize_gateway_path(path);
         let encoded = base64_encode(data);
-        self.rpc(
-            "POST",
-            "/fs/write",
-            Some(json!({
-                "path": normalized,
-                "data_base64": encoded,
-                "overwrite": !append,
-                "append": append,
-                "create_parent": true,
-            })),
-        )
-        .await
+        // Same ceiling as the chunked upload: this route carries the whole file
+        // in one frame, so it is not a "fast route" and must not be judged by
+        // the 45 s unary ceiling.
+        let connection = self.connect().await?;
+        let response = connection
+            .request(
+                "POST",
+                "/fs/write",
+                Some(json!({
+                    "path": normalized,
+                    "data_base64": encoded,
+                    "overwrite": !append,
+                    "append": append,
+                    "create_parent": true,
+                })),
+                0,
+                UPLOAD_TIMEOUT,
+            )
+            .await?;
+        let response = response.ensure_ok()?;
+        if !response.is_json() {
+            bail!("/fs/write returned {} bytes of binary data", response.body.len());
+        }
+        Ok(unwrap_envelope(response.json()?)?)
     }
 
     pub async fn fs_delete(&self, path: &str, recursive: bool) -> Result<Value> {
