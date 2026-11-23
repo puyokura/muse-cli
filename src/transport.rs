@@ -66,6 +66,16 @@ impl RpcResponse {
     }
 }
 
+/// Render a ceiling without rounding it to nothing: a 150 ms test window and a
+/// 45 s ceiling must not both print as "0s".
+fn describe_timeout(timeout: std::time::Duration) -> String {
+    if timeout.as_secs() >= 1 {
+        format!("{:.0}s", timeout.as_secs_f64())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
 fn truncate(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();
@@ -422,16 +432,16 @@ impl HatchConnection {
                 };
                 if busy {
                     bail!(
-                        "Hatch RPC {method} {path} timed out after {:.0}s; the socket is \
+                        "Hatch RPC {method} {path} timed out after {}; the socket is \
                          still carrying other traffic, so this route is slow rather than dead",
-                        timeout.as_secs_f64()
+                        describe_timeout(timeout)
                     )
                 }
                 self.close().await;
                 bail!(
-                    "Hatch RPC {method} {path} timed out after {:.0}s; the connection was \
+                    "Hatch RPC {method} {path} timed out after {}; the connection was \
                      discarded so the next call reconnects",
-                    timeout.as_secs_f64()
+                    describe_timeout(timeout)
                 )
             }
         }
@@ -786,6 +796,9 @@ mod tests {
     /// A fake Hatch gateway: completes the Noise handshake, then answers (or
     /// deliberately withholds on) request frames. Real sockets, so the test
     /// covers the framing and the reader/writer tasks rather than a mock shape.
+    /// The one route the fake gateway never answers on a live socket.
+    const SLOW_ROUTE: &str = "/api/always-slow";
+
     struct FakeGateway {
         url: String,
         accepted: Arc<AtomicI64>,
@@ -881,15 +894,34 @@ mod tests {
             // same way, which is enough to tell "the call completed" from "the
             // wire went quiet".
             let mut stream_id = 0i64;
+            let mut request_path: Option<String> = None;
+            let mut nested: Option<Vec<u8>> = None;
             for (field, value) in crate::wire::fields(&service_frame)
                 .map_err(anyhow::Error::msg)?
             {
-                if let (1, crate::wire::Field::Varint(raw)) = (field, value) {
-                    stream_id = raw as i64;
+                match (field, value) {
+                    (1, crate::wire::Field::Varint(raw)) => stream_id = raw as i64,
+                    // ApplicationRequest is field 2; its own field 2 is the path.
+                    (2, crate::wire::Field::Bytes(raw)) => nested = Some(raw.to_vec()),
+                    _ => {}
+                }
+            }
+            if let Some(nested) = nested {
+                for (field, value) in crate::wire::fields(&nested)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    if let (2, crate::wire::Field::Bytes(raw)) = (field, value) {
+                        request_path = Some(String::from_utf8_lossy(raw).into_owned());
+                    }
                 }
             }
             if !answer {
                 // Withhold on purpose: this is the stall from the issue.
+                continue;
+            }
+            // One path stalls while the rest answer, so a busy socket can be
+            // told apart from a dead one.
+            if request_path.as_deref() == Some(SLOW_ROUTE) {
                 continue;
             }
             let response = crate::wire::ApplicationResponse {
@@ -1131,6 +1163,75 @@ mod tests {
             connection.closed_reason().await.is_some(),
             "a silent stream must discard the connection, or every later poll stalls again"
         );
+    }
+
+    // Finding from review: a slow route on a busy socket must leave the
+    // connection alone. Other callers share it, and closing it aborts their
+    // streams — the invalidation is only correct when the wire is silent.
+    #[tokio::test]
+    async fn a_slow_route_on_a_busy_socket_keeps_the_connection() {
+        let busy = FakeGateway::start(true).await;
+        let connection = Arc::new(
+            HatchConnection::connect(&busy.url, "en")
+                .await
+                .expect("dial"),
+        );
+        // Prove the socket carries traffic.
+        connection
+            .request(
+                "POST",
+                "/api/ping",
+                Some(serde_json::json!({})),
+                SERVICE_DAEMON,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .expect("first ping");
+
+        // A request that will not be answered before its own ceiling, while
+        // the same socket keeps answering a different route. That is what a
+        // slow route on a healthy connection looks like.
+        let slow = {
+            let shared = connection.clone();
+            tokio::spawn(async move {
+                shared
+                    .request(
+                        "GET",
+                        SLOW_ROUTE,
+                        None,
+                        SERVICE_DAEMON,
+                        std::time::Duration::from_millis(500),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        connection
+            .request(
+                "POST",
+                "/api/ping",
+                Some(serde_json::json!({})),
+                SERVICE_DAEMON,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .expect("the socket answers other routes during the stall");
+        let err = slow
+            .await
+            .expect("slow task")
+            .expect_err("an unanswered route must time out");
+        let text = err.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        // The discriminating sentence: was it judged the route or the wire?
+        assert!(
+            text.contains("still carrying other traffic"),
+            "a busy socket must be judged as a slow route, got: {text}"
+        );
+        assert!(
+            connection.closed_reason().await.is_none(),
+            "a slow route must not close the shared socket"
+        );
+        connection.close().await;
     }
 
     #[test]
