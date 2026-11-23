@@ -169,9 +169,22 @@ mod tests {
     // guard is held until the block ends, so the second lock never returned and
     // the process stalled forever on the first stale connection. The eviction is
     // now a separate step, and this test only completes if no guard outlives it.
+    /// A client whose state path lives in a test-only directory, so the device
+    /// marker `MuseClient::new` writes lands there instead of in the repo.
+    fn scratch_client() -> (MuseClient, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-conn-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("session.json");
+        let client = MuseClient::new(path).expect("client");
+        (client, dir)
+    }
+
     #[tokio::test]
     async fn evicting_a_dead_connection_does_not_deadlock() {
-        let client = MuseClient::new(std::path::PathBuf::from("unused.json")).expect("client");
+        let (client, dir) = scratch_client();
         let dead = Arc::new(crate::transport::HatchConnection::detached());
         dead.close().await;
         *client.connection.lock().await = Some(dead.clone());
@@ -187,15 +200,17 @@ mod tests {
             client.connection.lock().await.is_none(),
             "the dead handle must be evicted from the cache"
         );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn a_live_connection_is_handed_back_unchanged() {
-        let client = MuseClient::new(std::path::PathBuf::from("unused.json")).expect("client");
+        let (client, dir) = scratch_client();
         let live = Arc::new(crate::transport::HatchConnection::detached());
         *client.connection.lock().await = Some(live.clone());
         let reused = client.reusable_cached().await.expect("live handle");
         assert!(Arc::ptr_eq(&reused, &live), "the cached handle must be reused");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
