@@ -294,6 +294,34 @@ pub fn encode_service_request(service: u64, service_frame: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Build the `ServiceResponse` envelope a fake gateway sends back. Production
+/// only decodes these, but a test peer has to speak the same framing.
+#[cfg(test)]
+pub fn encode_service_response(service_frame: &[u8]) -> Vec<u8> {
+    f_bytes(1, service_frame)
+}
+
+/// Server-side service frame carrying one complete response.
+#[cfg(test)]
+pub fn encode_service_frame_response(stream_id: i64, response: &ApplicationResponse) -> Vec<u8> {
+    let mut out = f_varint(1, stream_id as u64);
+    out.extend_from_slice(&f_bytes(3, &encode_application_response(response)));
+    out
+}
+
+#[cfg(test)]
+fn encode_application_response(response: &ApplicationResponse) -> Vec<u8> {
+    let mut out = f_varint(1, response.status as u64);
+    for header in &response.headers {
+        out.extend_from_slice(&f_bytes(2, &header.encode()));
+    }
+    if !response.body.is_empty() {
+        out.extend_from_slice(&f_bytes(3, &response.body));
+    }
+    out.extend_from_slice(&f_bool(4, response.end_body));
+    out
+}
+
 pub fn decode_service_response(data: &[u8]) -> Result<Vec<u8>, String> {
     for (field, value) in fields(data)? {
         if let (1, Field::Bytes(raw)) = (field, value) {
