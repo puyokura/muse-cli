@@ -117,26 +117,54 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// Default state location: `$MUSE_MCP_STATE`, else the OS config directory.
-pub fn default_state_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("MUSE_MCP_STATE") {
-        return PathBuf::from(explicit);
+/// Environment variables that can name the state file, in priority order.
+///
+/// `MUSE_MCP_STATE` is the older, narrower name and stays first so existing
+/// setups keep winning. `MUSE_STATE` is the product-wide spelling the sibling
+/// CLIs (`cue`, `pickle`) also accept, so one rule covers all three:
+/// `<PRODUCT>_STATE` and `<PRODUCT>_MCP_STATE` both work.
+pub const STATE_ENV_VARS: &[&str] = &["MUSE_MCP_STATE", "MUSE_STATE"];
+
+/// Resolve the state path from an environment lookup.
+///
+/// Split out from [`default_state_path`] so the priority order can be tested
+/// without mutating the process environment, which is global state and hostile
+/// to tests that run in parallel.
+pub fn resolve_state_path<F>(var: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    // Presence decides, the value is used verbatim. That is exactly what the
+    // pre-existing code did for `MUSE_MCP_STATE`, so adding a second name cannot
+    // change how an existing setup resolves: an empty value still means "the
+    // caller set this badly", which fails loudly instead of silently picking a
+    // different file from another variable further down the list.
+    for name in STATE_ENV_VARS {
+        if let Some(value) = var(name) {
+            return PathBuf::from(value);
+        }
     }
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+    if let Some(dir) = var("XDG_CONFIG_HOME") {
         return PathBuf::from(dir).join("muse-mcp").join("session.json");
     }
     if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
+        if let Some(appdata) = var("APPDATA") {
             return PathBuf::from(appdata).join("muse-mcp").join("session.json");
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = var("HOME") {
         return PathBuf::from(home)
             .join(".config")
             .join("muse-mcp")
             .join("session.json");
     }
     PathBuf::from(".muse-mcp-session.json")
+}
+
+/// Default state location: `$MUSE_MCP_STATE`, `$MUSE_STATE`, else the OS config
+/// directory.
+pub fn default_state_path() -> PathBuf {
+    resolve_state_path(|name| std::env::var(name).ok())
 }
 
 pub struct MuseHttp {
@@ -672,5 +700,91 @@ impl Bootstrap {
                 url.to_string()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn the_older_variable_wins_over_the_product_wide_one() {
+        // Backward compatibility: an existing MUSE_MCP_STATE setup must not
+        // change behaviour because a newer name also happens to be set.
+        let path = resolve_state_path(lookup(&[
+            ("MUSE_MCP_STATE", "/a/one.json"),
+            ("MUSE_STATE", "/b/two.json"),
+        ]));
+        assert_eq!(path, PathBuf::from("/a/one.json"));
+    }
+
+    #[test]
+    fn the_product_wide_variable_is_accepted_alone() {
+        let path = resolve_state_path(lookup(&[("MUSE_STATE", "/b/two.json")]));
+        assert_eq!(path, PathBuf::from("/b/two.json"));
+    }
+
+    #[test]
+    fn neither_variable_set_falls_through_to_the_os_location() {
+        let path = resolve_state_path(lookup(&[("HOME", "/home/u")]));
+        assert_eq!(
+            path,
+            PathBuf::from("/home/u/.config/muse-mcp/session.json")
+        );
+    }
+
+    #[test]
+    fn xdg_is_preferred_over_home() {
+        let path = resolve_state_path(lookup(&[
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("HOME", "/home/u"),
+        ]));
+        assert_eq!(path, PathBuf::from("/xdg/muse-mcp/session.json"));
+    }
+
+    #[test]
+    fn an_empty_value_counts_as_set() {
+        // Matches the pre-change behaviour exactly: a present variable is used
+        // verbatim, so a bad value surfaces as a missing file rather than
+        // silently resolving to a different one from the next name.
+        let path = resolve_state_path(lookup(&[("MUSE_MCP_STATE", "")]));
+        assert_eq!(path, PathBuf::from(""));
+
+        let path = resolve_state_path(lookup(&[
+            ("MUSE_MCP_STATE", ""),
+            ("MUSE_STATE", "/b/two.json"),
+        ]));
+        assert_eq!(path, PathBuf::from(""), "the second name must not win");
+    }
+
+    #[test]
+    fn the_legacy_name_is_checked_first() {
+        // The order is the contract: if the product-wide name came first, every
+        // existing MUSE_MCP_STATE setup would be silently overridden.
+        let first = STATE_ENV_VARS.first().copied();
+        assert_eq!(first, Some("MUSE_MCP_STATE"));
+        assert!(
+            STATE_ENV_VARS.contains(&"MUSE_STATE"),
+            "the shared convention needs the product-wide name too"
+        );
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_kept_verbatim() {
+        // Nothing trims: paths with spaces are legal, and a value that looks
+        // padded is still what the caller asked for.
+        let path = resolve_state_path(lookup(&[("MUSE_STATE", "/tmp/two words/s.json")]));
+        assert_eq!(path, PathBuf::from("/tmp/two words/s.json"));
+        let padded = resolve_state_path(lookup(&[("MUSE_STATE", " /tmp/x.json ")]));
+        assert_eq!(padded, PathBuf::from(" /tmp/x.json "), "not trimmed");
     }
 }
