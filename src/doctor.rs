@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Ok,
     Warn,
@@ -112,10 +112,22 @@ impl Report {
 }
 
 /// Run every check. `live` adds the ones that touch the network.
-pub async fn diagnose(client: &Arc<MuseClient>, live: bool) -> Result<Report> {
+/// True when `--state` was given, so the source row can say so directly rather
+/// than inferring it from a path comparison that cannot distinguish "the flag
+/// chose the same path the environment would have" from "the environment chose".
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Origin {
+    pub state_from_flag: bool,
+}
+
+pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> Result<Report> {
     let mut checks = Vec::new();
 
     checks.push(check_state_file(client.state_path()));
+    // Say which variable chose the path. Without this, a state file that
+    // "is not the one I set" is indistinguishable from a stale file, and the
+    // variables are the whole point of the shared convention.
+    checks.push(check_state_source(client.state_path(), origin.state_from_flag));
     checks.push(check_device_id(client.state_path()));
 
     // Authentication against muse.ai does not use the gateway, so it can pass
@@ -234,6 +246,57 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool) -> Result<Report> {
     Ok(Report { checks })
 }
 
+/// Which environment variable, if any, selected the state path.
+///
+/// Reported separately from the file itself because an override that points at
+/// the wrong file looks exactly like a correct override with a stale session.
+fn check_state_source(path: &Path, from_flag: bool) -> Check {
+    check_state_source_with(path, from_flag, |name| std::env::var(name).ok())
+}
+
+/// The environment is injected for the same reason `resolve_state_path` takes a
+/// lookup: mutating the process environment from a test races every other test
+/// in the same binary.
+fn check_state_source_with<F>(path: &Path, from_flag: bool, var: F) -> Check
+where
+    F: Fn(&str) -> Option<String>,
+{
+    // The flag is authoritative when it was used: comparing paths cannot tell
+    // "the flag chose the same path the environment would have" apart from
+    // "the environment chose", and reporting the wrong variable is worse than
+    // reporting none.
+    if from_flag {
+        return Check::new(
+            "state from",
+            Status::Ok,
+            format!("--state={}", path.display()),
+        );
+    }
+    // Presence is the criterion, matching `resolve_state_path`: a variable set
+    // to an empty string still selected the path, and saying "unset" would send
+    // the reader looking for a different cause.
+    for name in crate::http::STATE_ENV_VARS {
+        if let Some(value) = var(name) {
+            let detail = if value.trim().is_empty() {
+                // The variable selected the path but named nothing, so printing
+                // the effective path would imply it came from this variable.
+                format!("{name} is set but empty")
+            } else {
+                format!("{name}={value}")
+            };
+            return Check::new("state from", Status::Ok, detail);
+        }
+    }
+    Check::new(
+        "state from",
+        Status::Ok,
+        format!(
+            "default location ({} unset)",
+            crate::http::STATE_ENV_VARS.join("/")
+        ),
+    )
+}
+
 fn check_state_file(path: &Path) -> Check {
     if !path.exists() {
         return Check::new(
@@ -328,6 +391,69 @@ mod tests {
         ]);
         assert!(report.failed());
         assert_eq!(report.to_json()["ok"], false);
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn the_flag_is_reported_when_it_was_used() {
+        // The case a path comparison could not distinguish: --state pointing at
+        // exactly the path the environment would have chosen.
+        let path = Path::new("/tmp/session.json");
+        let check = check_state_source_with(path, true, env(&[("MUSE_STATE", "/tmp/session.json")]));
+        assert_eq!(check.name, "state from");
+        assert_eq!(check.status, Status::Ok);
+        assert!(check.detail.starts_with("--state="), "{}", check.detail);
+    }
+
+    #[test]
+    fn the_winning_variable_is_named_in_priority_order() {
+        let check = check_state_source_with(
+            Path::new("/tmp/s.json"),
+            false,
+            env(&[("MUSE_MCP_STATE", "/a"), ("MUSE_STATE", "/b")]),
+        );
+        assert!(check.detail.starts_with("MUSE_MCP_STATE="), "{}", check.detail);
+
+        let check = check_state_source_with(
+            Path::new("/tmp/s.json"),
+            false,
+            env(&[("MUSE_STATE", "/b")]),
+        );
+        assert!(check.detail.starts_with("MUSE_STATE="), "{}", check.detail);
+    }
+
+    #[test]
+    fn no_variable_and_no_flag_is_the_default_location() {
+        let check = check_state_source_with(Path::new("/tmp/s.json"), false, env(&[]));
+        assert_eq!(
+            check.status, Status::Ok,
+            "the default location was determined, not skipped"
+        );
+        assert!(check.detail.contains("default location"), "{}", check.detail);
+    }
+
+    #[test]
+    fn an_empty_variable_still_names_the_variable_that_selected_the_path() {
+        // Reporting "unset" here would be false: the file resolution used that
+        // variable, and the reader needs to know which one to fix.
+        let check = check_state_source_with(
+            Path::new("/tmp/s.json"),
+            false,
+            env(&[("MUSE_MCP_STATE", "")]),
+        );
+        assert_eq!(check.status, Status::Ok);
+        assert!(
+            check.detail.contains("is set but empty"),
+            "an empty value must not be rendered as a path: {}",
+            check.detail
+        );
     }
 
     #[test]
