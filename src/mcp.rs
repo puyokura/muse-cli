@@ -19,7 +19,8 @@ pub const MUSE_INSTRUCTIONS: &str = "\
 Muse (Meta personal agent, com.facebook.aura / Hatch) tools.
 
 Auth: the session is reused from a state file (Windows %APPDATA%/muse-mcp, else \
-$XDG_CONFIG_HOME/muse-mcp or ~/.config/muse-mcp, override with MUSE_MCP_STATE). Call \
+$XDG_CONFIG_HOME/muse-mcp or ~/.config/muse-mcp; override with MUSE_MCP_STATE, \
+or MUSE_STATE when that is unset). Call \
 muse_status first; only when it reports signed_in=false do you need muse_login_start then \
 muse_login_verify with a code the user reads back.
 
