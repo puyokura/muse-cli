@@ -56,6 +56,10 @@ async fn run() -> Result<()> {
 
     // `--state` is global: pull it out before command parsing.
     let mut state_path = http::default_state_path();
+    // Remember that the flag was used, not just where it pointed: the doctor
+    // reports which of the four sources won, and a path comparison cannot tell
+    // "--state chose this" from "the environment chose the same path".
+    let mut state_from_flag = false;
     let mut filtered: Vec<String> = Vec::with_capacity(raw.len());
     let mut index = 0usize;
     while index < raw.len() {
@@ -64,11 +68,13 @@ async fn run() -> Result<()> {
                 .get(index + 1)
                 .ok_or_else(|| anyhow!("--state requires a path"))?;
             state_path = PathBuf::from(value);
+            state_from_flag = true;
             index += 2;
             continue;
         }
         if let Some(value) = raw[index].strip_prefix("--state=") {
             state_path = PathBuf::from(value);
+            state_from_flag = true;
             index += 1;
             continue;
         }
@@ -100,7 +106,7 @@ async fn run() -> Result<()> {
         "threads" => cmd_threads(&client, &args).await,
         "thread" => cmd_thread(&client, &args).await,
         "chat" | "ask" => cmd_chat(&client, &args).await,
-        "doctor" => cmd_doctor(&client, &args).await,
+        "doctor" => cmd_doctor(&client, &args, state_from_flag).await,
         "relay" => cmd_relay(&client, &args).await,
         "history" => cmd_history(&client, &args).await,
         "cancel" => cmd_cancel(&client, &args).await,
@@ -258,7 +264,8 @@ GLOBAL
   --thread NAME  Target a named sub-chat
 
 ENVIRONMENT
-  MUSE_MCP_STATE   Override the session file path
+  MUSE_MCP_STATE   Override the session file path (checked first)
+  MUSE_STATE       Same, product-wide spelling; used when the above is unset
   MUSE_MCP_LOG     tracing filter, e.g. muse_mcp=debug
 ",
         version = env!("CARGO_PKG_VERSION")
@@ -735,9 +742,13 @@ async fn cmd_quota(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 }
 
 /// Run the health checks and summarise each layer.
-async fn cmd_doctor(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
+async fn cmd_doctor(
+    client: &Arc<MuseClient>,
+    args: &Args,
+    state_from_flag: bool,
+) -> Result<()> {
     let live = args.has("live");
-    let report = doctor::diagnose(client, live).await?;
+    let report = doctor::diagnose(client, live, doctor::Origin { state_from_flag }).await?;
     if args.has("json") {
         println!("{}", cli::render(&report.to_json()));
     } else {
