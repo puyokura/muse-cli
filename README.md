@@ -107,7 +107,7 @@ muse status
 5. `$HOME/.config/muse-mcp/session.json`
 
 `MUSE_MCP_STATE` は従来の名前で、これが設定されていれば常に勝つ（既存環境の挙動は変わらない）。
-`MUSE_STATE` は 3 ツール共通の `<PRODUCT>_STATE` 規約側の名前で、前者が未設定のときだけ効く。
+`MUSE_STATE` は製品名を冠した短い名前で、前者が未設定のときだけ効く。
 
 「設定されているか」で判定し、値はそのまま使う。空文字に設定した場合も
 「未設定」ではなく「そのパス」として扱う（変更前と同じ挙動）。
@@ -122,8 +122,6 @@ state from  ok    MUSE_STATE=/home/u/.config/muse-mcp/session.json
 `--state` を指定した場合は、環境変数が同じパスを指していても `--state=...` と出る
 （どちらが選んだかを推測せず、指定の有無で決める）。どれも無ければ
 `default location` になる。
-`cue` と `pickle` も同じ規約（`<PRODUCT>_MCP_STATE` ＞ `<PRODUCT>_STATE`）なので、
-環境変数の組み立てを 3 ツール間で揃えられる。
 
 abra トークン（Stefi REST 用）とゲートウェイ資格情報は別物なので、状態ファイルでは
 `abra_token` と `hatch_credential` に分けて保存する。混ぜると REST が 401 になる。

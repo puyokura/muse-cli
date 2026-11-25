@@ -120,9 +120,8 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
 /// Environment variables that can name the state file, in priority order.
 ///
 /// `MUSE_MCP_STATE` is the older, narrower name and stays first so existing
-/// setups keep winning. `MUSE_STATE` is the product-wide spelling the sibling
-/// CLIs (`cue`, `pickle`) also accept, so one rule covers all three:
-/// `<PRODUCT>_STATE` and `<PRODUCT>_MCP_STATE` both work.
+/// setups keep winning. `MUSE_STATE` is the short product-name spelling, so
+/// both `<PRODUCT>_MCP_STATE` and `<PRODUCT>_STATE` work.
 pub const STATE_ENV_VARS: &[&str] = &["MUSE_MCP_STATE", "MUSE_STATE"];
 
 /// Resolve the state path from an environment lookup.
