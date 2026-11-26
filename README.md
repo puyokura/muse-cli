@@ -325,7 +325,7 @@ muse settings read
 muse settings set-voice <voice-id>
 muse goals list|get|create|update|delete
 muse web <METHOD> /api/... [--json JSON] [--csrf]
-muse relay <prompt> --muse-session <id> --dsh-session <id> --request-id <id>
+muse relay <prompt> --muse-session <id> --dsh-session <id> --dsh-model <name>
 muse rpc <METHOD> <path> [--set k=v]... [--json-file F] [--confirm]
 muse tools
 muse call <tool> [--json JSON]
@@ -562,28 +562,38 @@ dsh への登録は `.dsh/cordis.patch.yml`。
 
 ## DSH との対話（muse-relay）
 
-DSH と Muse の往復には、両方向とも同じ形式のヘッダを付ける。Muse → DSH 方向は
+DSH と Muse の往復には、同じ形式のヘッダを付ける。Muse → DSH 方向は
 dsh-session-api の Muse 窓が付与し、DSH → Muse 方向は **このサーバが付与する**。
 モデルに書かせない。書かせると文面が揺れて機械的に読めなくなる。
+
+**この形式は片側だけ更新済み。** Muse → DSH 側の producer がまだ
+`requestId` を書いている間は、その 3 項目がここの `dshModel` と一致しない。
+このサーバは自分が付けるブロックと同じ 3 項目を要求するので、旧形式の
+ブロックを持つ本文は配送しない（値が欠けているブロックは通さない、という規則の
+適用結果であって、別扱いではない）。両方向を揃える作業は DSH 側に残っている。
 
 ```
 [muse-relay]
   museSessionId: <宛先の Muse チャットの ID>
   dshSessionId: <送信元 dsh セッションの ID>
-  requestId: <相関 ID>
+  dshModel: <送信元のモデル名。provider/model でも model だけでもよい>
 ```
 
-同じ3値はワイヤ上のヘッダにも載る（`museSessionId` / `dshSessionId` / `requestId`）。
-`requestId` はトランスポートの `x-request-id` にも流用する。
+同じ3値はワイヤ上のヘッダにも載る（`museSessionId` / `dshSessionId` / `dshModel`）。
 
 ```
 muse relay "本文" \
   --muse-session 002486c1-6c8e-4228-a5f9-35005acf9a17 \
-  --request-id muse-mcp-relay-reverse-20261115-b206576f-1
+  --dsh-model deepseek/v4.1-flash-eco
 ```
 
-MCP は `muse_relay(prompt, museSessionId, dshSessionId, requestId, reply_timeout_sec)`。
+MCP は `muse_relay(prompt, museSessionId, dshSessionId, dshModel, reply_timeout_sec)`。
 引数名はワイヤと同じ camelCase で、`prompt` だけは既存名を変えていない。
+
+`dshModel` は旧 `requestId` の席に置いた値で、1ターンごとの相関 ID は廃止した。
+ID は毎回生成して本文・ヘッダ・`x-request-id` に配る必要があり、トランスポートの
+相関（1回のソケット往復）と中継の帰属（1組のセッション）という別の寿命を1つの文字列に
+押し込んでいた。ターンの相関は戻り値の `sent_message_id` で足りる。
 
 ### サーバが決めること
 
@@ -591,9 +601,10 @@ MCP は `muse_relay(prompt, museSessionId, dshSessionId, requestId, reply_timeou
 |---|---|
 | `museSessionId` | 必須。小文字 UUID でなければ配送しない |
 | `dshSessionId` | 省略時は `DSH_SESSION_ID` から埋める。引数と環境が食い違えば配送しない。両方無ければ配送しない |
-| `requestId` | 渡された値はそのまま使う（Muse 発の依頼への返信）。無ければ `dsh-<uuid>` を生成 |
+| `dshModel` | 省略時は `DSH_MODEL` から埋める。引数と環境が食い違えば配送しない。両方無ければ配送しない。生成・補完はしない |
 
 3項目がそろわない限り配送しない。ヘッダ無しで送る後方互換は無い。
+3項目とも 256 バイト以下で、CR・LF・NUL を含む制御文字は拒否する。
 
 ### 本文側の偽装と重複
 
@@ -608,11 +619,11 @@ MCP は `muse_relay(prompt, museSessionId, dshSessionId, requestId, reply_timeou
 ### 監査
 
 配送のたびに、状態ファイルと同じディレクトリの `relay-audit.jsonl` へ1行追記する。
-記録するのは `museSessionId` / `dshSessionId` / `requestId` / 配送結果だけ。
+記録するのは `museSessionId` / `dshSessionId` / `dshModel` / 配送結果だけ。
 本文は記録しない（監査の範囲を本文全文へ広げない）。
 
 ```json
-{"at_ms":1794715148670,"delivered":true,"detail":"7050114c-...","dshSessionId":"b206576f-...","museSessionId":"002486c1-...","requestId":"muse-mcp-relay-reverse-20261115-b206576f-1","tool":"muse relay"}
+{"at_ms":1794715148670,"delivered":true,"detail":"7050114c-...","dshModel":"deepseek/v4.1-flash-eco","dshSessionId":"b206576f-...","museSessionId":"002486c1-...","tool":"muse relay"}
 ```
 
 ## 必須化の範囲
@@ -634,7 +645,7 @@ Windows と Linux の両方でビルド・実行を実測している。macOS �
 | 項目 | Windows | Linux |
 |---|---|---|
 | ビルド | `cargo build --release` | 同左（Debian 13 / rustc 1.99.1 で実測） |
-| テスト | 151 件 green（Windows） | 152 件 green（Debian 13 / rustc 1.99.1、Unix専用1件を含む） |
+| テスト | 155 件 green（Windows） | 156 件 green（Debian 13 / rustc 1.99.1、Unix専用1件を含む） |
 | 状態ファイル | `%APPDATA%\muse-mcp\session.json` | `$XDG_CONFIG_HOME/muse-mcp/session.json`、無ければ `$HOME/.config/...` |
 | 状態の権限 | 既定の ACL | 0600（ファイル）と 0700（ディレクトリ） |
 | 保存方式 | 一時ファイル→rename | 同左 |
