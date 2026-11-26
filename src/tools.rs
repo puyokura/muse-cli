@@ -119,14 +119,14 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "muse_relay",
-            "description": "Send one prompt to Muse on the relay path. The server resolves museSessionId, dshSessionId, and requestId, refuses anything it cannot attribute, and prepends a [muse-relay] block to the body itself, matching the format Muse uses toward DSH; the same three values also go on the wire as headers. Do not write a [muse-relay] block into prompt: a block contradicting the resolved values is an error, and an identical one is stripped. museSessionId is required and must be a lower-case UUID. dshSessionId comes from DSH_SESSION_ID when omitted and is checked against the argument when both exist. requestId is kept verbatim for replies and generated as dsh-<uuid> when absent. Each delivery is recorded in relay-audit.jsonl next to the session state, with the three ids and the outcome but not the body. Attachments go through attachment_kind: image (default, inlined so the agent can look at it) or file (stored under user/files in the VM workspace and referenced as text).",
+            "description": "Send one prompt to Muse on the relay path. The server resolves museSessionId, dshSessionId, and dshModel, refuses anything it cannot attribute, and prepends a [muse-relay] block to the body itself, matching the format Muse uses toward DSH; the same three values also go on the wire as headers. Do not write a [muse-relay] block into prompt: a block contradicting the resolved values is an error, and an identical one is stripped. museSessionId is required and must be a lower-case UUID. dshSessionId comes from DSH_SESSION_ID and dshModel from DSH_MODEL when omitted; a value that disagrees with the environment is refused, and neither is ever invented. There is no request id: correlate the turn through sent_message_id. Each delivery is recorded in relay-audit.jsonl next to the session state, with the three values and the outcome but not the body. Attachments go through attachment_kind: image (default, inlined so the agent can look at it) or file (stored under user/files in the VM workspace and referenced as text).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Message to deliver to the Muse agent" },
                     "museSessionId": { "type": "string", "description": "Required. The Muse conversation the message is delivered to, as a lower-case UUID. A name or a malformed id is refused before delivery." },
                     "dshSessionId": { "type": "string", "description": "The sending DSH session. Filled from DSH_SESSION_ID when omitted; a value that disagrees with it is refused." },
-                    "requestId": { "type": "string", "description": "Correlation id. Reply to a Muse-originated request with the requestId you received; omit it and the server generates a unique dsh- id." },
+                    "dshModel": { "type": "string", "description": "The model the sending DSH turn is running on, e.g. deepseek/v4.1-flash-eco. Filled from DSH_MODEL when omitted; a value that disagrees with it is refused, and a missing one is an error rather than a guess." },
                     "attachments": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -654,7 +654,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let envelope = crate::relay::RelayEnvelope::resolve(
                 args.get("museSessionId").and_then(Value::as_str),
                 args.get("dshSessionId").and_then(Value::as_str),
-                args.get("requestId").and_then(Value::as_str),
+                args.get("dshModel").and_then(Value::as_str),
                 &prompt,
             )?;
             let headers = envelope.to_headers()?;
@@ -697,7 +697,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     "tool": "muse_relay",
                     "museSessionId": envelope.muse_session_id,
                     "dshSessionId": envelope.dsh_session_id,
-                    "requestId": envelope.request_id,
+                    "dshModel": envelope.dsh_model,
                     "delivered": delivered,
                     "detail": detail,
                 }),

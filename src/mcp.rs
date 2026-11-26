@@ -38,9 +38,10 @@ direct file API when the target is inside the workspace.
 Sub-chats: thread ids are derived from the name, so the same name always resumes the \
 same conversation. An unknown name is not created implicitly.
 
-Relay turns (DSH<->Muse): muse_relay puts museSessionId, dshSessionId, and requestId \
-on the wire and also reuses requestId as the transport x-request-id. The requestId is \
-not stored in the gateway transcript; correlate with the returned sent_message_id.
+Relay turns (DSH<->Muse): muse_relay puts museSessionId, dshSessionId, and dshModel \
+on the wire. There is no per-turn request id: the transport generates its own \
+x-request-id, and the relay turn is correlated through the returned sent_message_id \
+instead.
 
 Destructive calls (muse_rpc DELETE/PUT, muse_goals delete, muse_session_action delete) \
 need confirm=true. muse_fs_delete does not ask, and there is no restore route.";
