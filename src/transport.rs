@@ -694,9 +694,12 @@ fn redact_url(url: &str) -> String {
 
 /// Build the header list for one request.
 ///
-/// Baseline headers first, then the caller's. A caller-supplied `x-request-id`
-/// replaces the generated one so a correlation id stays identical everywhere it
-/// is visible instead of appearing as two unrelated ids.
+/// Baseline headers first, then the caller's.
+///
+/// A caller-supplied `x-request-id` still replaces the generated one. Nothing
+/// in this client relies on that any more (the relay no longer borrows the id),
+/// but the header is caller-facing through `muse raw` and `muse rpc`, and
+/// overriding the transport's id is the whole reason those accept headers.
 pub(crate) fn merge_headers(json_body: bool, locale: &str, extra: &[Header]) -> Vec<Header> {
     let mut headers = Vec::new();
     if json_body {
@@ -728,7 +731,7 @@ mod tests {
         vec![
             Header::new("museSessionId", "eeb1c4d1-8927-84dd-8037-9a23d2e2b2f0"),
             Header::new("dshSessionId", "ac5f1193-2a35-4be1-9b1c-485620007002"),
-            Header::new("requestId", "lfm3-a1b-v2-layeralloc-20261114-ac5f1193-1"),
+            Header::new("dshModel", "deepseek/v4.1-flash-eco"),
         ]
     }
 
@@ -1250,7 +1253,7 @@ mod tests {
         let keys: Vec<&str> = headers.iter().map(|h| h.key.as_str()).collect();
         assert!(keys.contains(&"museSessionId"));
         assert!(keys.contains(&"dshSessionId"));
-        assert!(keys.contains(&"requestId"));
+        assert!(keys.contains(&"dshModel"));
     }
 
     #[test]
@@ -1275,7 +1278,7 @@ mod tests {
             &[
                 Header::new("museSessionId", "eeb1c4d1-8927-84dd-8037-9a23d2e2b2f0"),
                 Header::new("dshSessionId", "ac5f1193-2a35-4be1-9b1c-485620007002"),
-                Header::new("requestId", "relay-1"),
+                Header::new("dshModel", "deepseek/v4.1-flash-eco"),
             ],
         );
         let request = ApplicationRequest {
@@ -1292,8 +1295,8 @@ mod tests {
         assert!(text.contains("eeb1c4d1-8927-84dd-8037-9a23d2e2b2f0"));
         assert!(text.contains("dshSessionId"));
         assert!(text.contains("ac5f1193-2a35-4be1-9b1c-485620007002"));
-        assert!(text.contains("requestId"));
-        assert!(text.contains("relay-1"));
+        assert!(text.contains("dshModel"));
+        assert!(text.contains("deepseek/v4.1-flash-eco"));
     }
 
     #[test]

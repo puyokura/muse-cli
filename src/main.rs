@@ -150,7 +150,7 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         "slash" => &["list", "json", "timeout"],
         "usage" => &["json", "timeout"],
         "relay" => &[
-            "muse-session", "dsh-session", "request-id", "image", "file", "timeout", "poll",
+            "muse-session", "dsh-session", "dsh-model", "image", "file", "timeout", "poll",
         ],
         "history" => &["limit", "follow", "interval", "until-idle", "count", "json"],
         "cancel" => &[],
@@ -241,8 +241,9 @@ LOW LEVEL
 RELAY HEADERS
   --muse-session ID   Muse conversation the prompt is delivered to
   --dsh-session ID    DSH session that issued this turn
-  --request-id ID     Correlation id for this single turn
-  Env fallback: MUSE_SESSION_ID / DSH_SESSION_ID / REQUEST_ID (flags win).
+  --dsh-model NAME    Model the sending DSH turn is running on (or DSH_MODEL)
+  Env fallback: MUSE_SESSION_ID / DSH_SESSION_ID / DSH_MODEL. A flag and its
+  variable must agree; a disagreement is refused rather than overridden.
   Values must be non-empty, <= 256 chars, and free of control characters.
 
 JSON INPUT
@@ -821,7 +822,7 @@ async fn cmd_chat(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 /// wait for the reply.
 ///
 /// This is the dedicated entry point for DSH <-> Muse turns: it always sends
-/// `museSessionId`, `dshSessionId`, and `requestId` (by flag or environment) and
+/// `museSessionId`, `dshSessionId`, and `dshModel` (by flag or environment) and
 /// reports the triple back so the caller can log it against its own transcript.
 async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let prompt = args
@@ -847,7 +848,7 @@ async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let envelope = relay::RelayEnvelope::resolve(
         relay.muse_session_id.as_deref().or(thread_session.as_deref()),
         relay.dsh_session_id.as_deref(),
-        relay.request_id.as_deref(),
+        relay.dsh_model.as_deref(),
         &prompt,
     )?;
     let headers = envelope.to_headers()?;
@@ -876,7 +877,7 @@ async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             "tool": "muse relay",
             "museSessionId": envelope.muse_session_id,
             "dshSessionId": envelope.dsh_session_id,
-            "requestId": envelope.request_id,
+            "dshModel": envelope.dsh_model,
             "delivered": delivered,
             "detail": detail,
         }),
@@ -918,8 +919,8 @@ fn relay_headers(args: &Args) -> Result<relay::RelayHeaders> {
     };
     Ok(relay::RelayHeaders {
         muse_session_id: pick("muse-session", "MUSE_SESSION_ID"),
-        dsh_session_id: pick("dsh-session", "DSH_SESSION_ID"),
-        request_id: pick("request-id", "REQUEST_ID"),
+        dsh_session_id: pick("dsh-session", relay::ENV_DSH_SESSION),
+        dsh_model: pick("dsh-model", relay::ENV_DSH_MODEL),
     })
 }
 
