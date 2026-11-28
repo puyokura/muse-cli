@@ -271,14 +271,12 @@ pub async fn exec_ssh(host: &str, command: &str, timeout: Duration) -> Result<Ex
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    // ssh itself exits 255 when the connection failed, which is distinct from a
-    // remote command that legitimately exited 255. Only the former has empty
-    // stdout and a stderr that mentions the connection.
-    if output.status.code() == Some(255) && stdout.trim().is_empty() {
-        bail!(
-            "ssh could not connect to `{host}`: {}",
-            stderr.trim()
-        );
+    // ssh itself exits 255 when it failed, but so can a remote command. Exit
+    // status alone cannot tell them apart, so the stderr is checked for what
+    // ssh says when it never connected. A real tool that exits 255 keeps its
+    // exit code instead of being reported as a connection failure.
+    if output.status.code() == Some(255) && stdout.trim().is_empty() && looks_like_connection_failure(&stderr) {
+        bail!("ssh could not connect to `{host}`: {}", stderr.trim());
     }
     let combined = if stderr.trim().is_empty() {
         stdout
@@ -299,6 +297,27 @@ pub async fn exec_ssh(host: &str, command: &str, timeout: Duration) -> Result<Ex
         reply_text: String::new(),
         transport: TRANSPORT_SSH,
     })
+}
+
+/// Whether ssh's stderr describes a connection failure rather than a remote
+/// command's own output.
+///
+/// The messages are ssh's, not ours, and they are matched by shape: the
+/// variants differ by platform and locale. A remote command that exits 255
+/// without writing to stdout keeps its own exit code because none of these
+/// phrases appear.
+fn looks_like_connection_failure(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    const MARKERS: [&str; 7] = [
+        "could not resolve hostname",
+        "connection refused",
+        "connection timed out",
+        "connection closed",
+        "permission denied",
+        "no route to host",
+        "host key verification failed",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 /// Convenience wrapper for `muse sys <verb> <target>`.
