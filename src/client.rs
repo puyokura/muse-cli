@@ -149,6 +149,134 @@ mod tests {
         assert!(find_turn_reply(&history, Some("m-new")).is_none());
     }
 
+    // Review finding: a reply that anchors itself by `reply_to_message_id`
+    // sits at the anchor index. Skipping anchor+1 stranded exactly the shape
+    // the fallback exists for.
+    #[test]
+    fn a_self_anchored_reply_is_confirmable() {
+        let reply = json!({
+            "event_name": "message.assistant",
+            "message_id": "a1",
+            "reply_to_message_id": "m1",
+            "display_text": "finished",
+        });
+        // The submitted user event is NOT in the window: only the reply that
+        // anchors to it is. That is the shape where anchor == the reply index.
+        let history = json!({ "chat_events": [reply] });
+        let (_, text) = fallback_candidate(&history, Some("m1")).expect("candidate");
+        assert_eq!(text, "finished");
+
+        // find_turn_reply has to agree, or the two paths disagree about the
+        // same history.
+        let settled = json!({
+            "event_name": "message.assistant",
+            "message_id": "a1",
+            "reply_to_message_id": "m1",
+            "display_text": "finished",
+            "status": "completed",
+        });
+        let history = json!({ "chat_events": [settled] });
+        assert!(find_turn_reply(&history, Some("m1")).is_some());
+    }
+
+    // Review finding: the gateway has used more than one spelling for "still
+    // being generated", and `streaming` can sit on the event itself.
+    #[test]
+    fn every_observed_streaming_shape_is_vetoed() {
+        for bad in [
+            json!({"event_name": "message.assistant", "message_id": "a", "display_text": "3", "status": "in_progress"}),
+            json!({"event_name": "message.assistant", "message_id": "a", "display_text": "3", "status": "generating"}),
+            json!({"event_name": "message.assistant", "message_id": "a", "display_text": "3", "streaming": true}),
+            json!({"event_name": "message.assistant", "message_id": "a", "display_text": "3",
+                   "payload": {"metadata": {"streaming": true}}}),
+        ] {
+            assert!(is_streaming_event(&bad), "not vetoed: {bad}");
+            let history = json!({"chat_events": [event("user", "m1", "p", None), bad.clone()]});
+            assert!(
+                fallback_candidate(&history, Some("m1")).is_none(),
+                "a streaming event was confirmable: {bad}"
+            );
+        }
+    }
+
+    // Issue #1, first leg: the text-stability fallback must never confirm the
+    // previous turn's reply. Before this, a new turn that had not produced an
+    // assistant event yet returned the old answer as `replied: true` after
+    // roughly two polls.
+    #[test]
+    fn the_fallback_ignores_a_previous_turns_reply() {
+        let history = json!({
+            "chat_events": [
+                event("user", "m-old", "earlier prompt", None),
+                event("assistant", "a-old", "earlier answer", Some("completed")),
+            ]
+        });
+        // The submitted message is not in this window, so nothing here can be
+        // attributed to it.
+        assert!(fallback_candidate(&history, Some("m-new")).is_none());
+        // Without an anchor at all, the same rule applies.
+        assert!(fallback_candidate(&history, None).is_none());
+    }
+
+    // Issue #1, second leg: a reply that is still streaming goes quiet while
+    // tools run, and a short prefix such as "3" then repeats unchanged across
+    // polls. That is not a finished answer.
+    #[test]
+    fn the_fallback_ignores_a_paused_streaming_reply() {
+        let history = json!({
+            "chat_events": [
+                event("user", "m1", "run the tool", None),
+                event("assistant", "a1", "3", Some("streaming")),
+            ]
+        });
+        assert!(
+            fallback_candidate(&history, Some("m1")).is_none(),
+            "a streaming fragment must not be confirmable"
+        );
+
+        // The gateway can also express it as payload.metadata.streaming with no
+        // status at all, so that shape is covered too.
+        let mut streaming = event("assistant", "a1b", "3", None);
+        streaming["payload"] = json!({
+            "display_text": "3",
+            "metadata": { "streaming": true }
+        });
+        let history = json!({
+            "chat_events": [event("user", "m1", "run the tool", None), streaming]
+        });
+        assert!(fallback_candidate(&history, Some("m1")).is_none());
+    }
+
+    // The fallback still has to work when the gateway omits a terminal status:
+    // an anchored, non-streaming reply is confirmable.
+    #[test]
+    fn the_fallback_confirms_an_anchored_unsettled_reply() {
+        let history = json!({
+            "chat_events": [
+                event("user", "m1", "prompt", None),
+                event("assistant", "a1", "finished answer", None),
+            ]
+        });
+        let (reply, text) = fallback_candidate(&history, Some("m1")).expect("candidate");
+        assert_eq!(text, "finished answer");
+        assert_eq!(reply["message_id"], "a1");
+    }
+
+    // A settled reply is handled by find_turn_reply; the fallback must not
+    // double-report it, or a status-bearing reply would take the unanchored
+    // path.
+    #[test]
+    fn the_fallback_leaves_settled_replies_to_find_turn_reply() {
+        let history = json!({
+            "chat_events": [
+                event("user", "m1", "prompt", None),
+                event("assistant", "a1", "answer", Some("completed")),
+            ]
+        });
+        assert!(fallback_candidate(&history, Some("m1")).is_none());
+        assert!(find_turn_reply(&history, Some("m1")).is_some());
+    }
+
     #[test]
     fn falls_back_to_newest_reply_without_a_message_id() {
         let history = json!({
@@ -365,39 +493,113 @@ mod tests {
 
 }
 
-/// Text of the newest assistant event in a history payload, if any.
-fn newest_assistant_text(history: &Value) -> Option<String> {
-    let event = newest_assistant_event(history)?;
+/// `status` of an event, from the event or from `payload`.
+fn event_status(event: &Value) -> Option<&str> {
     event
-        .get("display_text")
+        .get("status")
         .and_then(Value::as_str)
-        .map(str::to_string)
         .or_else(|| {
             event
                 .get("payload")
-                .and_then(|payload| payload.get("display_text"))
+                .and_then(|payload| payload.get("status"))
                 .and_then(Value::as_str)
-                .map(str::to_string)
         })
 }
 
-/// Newest assistant event in a history payload.
-fn newest_assistant_event(history: &Value) -> Option<Value> {
+/// Whether the gateway marks this event as still being generated.
+///
+/// A streaming event is deliberately excluded from the text-stability fallback:
+/// its text goes quiet for seconds at a time while tools run, and two identical
+/// polls of a one-character prefix look exactly like a finished short answer.
+/// That is how a fragment such as `"3"` was returned as a complete reply.
+fn is_streaming_event(event: &Value) -> bool {
+    // Status spellings the gateway has been observed to use for "not finished".
+    // Anything not in this list falls through to the metadata check rather than
+    // being treated as settled: this function is a veto, and a false negative
+    // here is the "3" defect again.
+    if matches!(
+        event_status(event),
+        Some("streaming") | Some("in_progress") | Some("generating")
+    ) {
+        return true;
+    }
+    // `streaming` can sit on the event or inside `payload.metadata`; both were
+    // seen in recorded payloads, and checking one of them misses the other.
+    let flag = |at: Option<&Value>| at.and_then(Value::as_bool);
+    let on_event = flag(event.get("streaming"));
+    let on_metadata = flag(
+        event
+            .get("payload")
+            .and_then(|payload| payload.get("metadata"))
+            .and_then(|metadata| metadata.get("streaming")),
+    );
+    on_event == Some(true) || on_metadata == Some(true)
+}
+
+/// The only event the text-stability fallback may confirm.
+///
+/// Two conditions, both from the reported defect:
+///
+/// - it must come strictly after the event the submission produced. Without the
+///   anchor in this window there is no way to prove any event belongs to this
+///   turn, and the newest assistant event is then the previous turn's answer.
+/// - it must not be streaming. A paused fragment is not a finished reply.
+///
+/// Returns the event and its text so the caller can compare text across polls.
+fn fallback_candidate(history: &Value, sent_message_id: Option<&str>) -> Option<(Value, String)> {
+    let sent = sent_message_id?;
     let events = history
         .get("chat_events")
         .and_then(Value::as_array)
         .or_else(|| history.get("result")?.get("chat_events")?.as_array())?;
-    events
-        .iter()
-        .rev()
-        .find(|event| {
-            event
-                .get("event_name")
-                .and_then(Value::as_str)
-                .map(|name| name.starts_with("message.assistant"))
-                .unwrap_or(false)
-        })
-        .cloned()
+    let anchor = events.iter().position(|event| {
+        event.get("message_id").and_then(Value::as_str) == Some(sent)
+            || event.get("reply_to_message_id").and_then(Value::as_str) == Some(sent)
+    })?;
+    // A reply that anchors itself (its `reply_to_message_id` is the submitted
+    // id) sits AT the anchor index, not after it. Skipping it stranded exactly
+    // the shape this fallback exists for: a finished reply with no terminal
+    // status.
+    let anchored_is_assistant = events[anchor]
+        .get("event_name")
+        .and_then(Value::as_str)
+        .map(|name| name.starts_with("message.assistant"))
+        .unwrap_or(false);
+    let first_candidate = if anchored_is_assistant { anchor } else { anchor + 1 };
+    let is_assistant = |event: &Value| {
+        event
+            .get("event_name")
+            .and_then(Value::as_str)
+            .map(|name| name.starts_with("message.assistant"))
+            .unwrap_or(false)
+    };
+    let is_settled = |event: &Value| {
+        matches!(
+            event_status(event),
+            Some("completed") | Some("failed") | Some("error")
+        )
+    };
+    let text_of = |event: &Value| {
+        event
+            .get("display_text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                event
+                    .get("payload")
+                    .and_then(|payload| payload.get("display_text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+    };
+    for event in events.iter().skip(first_candidate).rev() {
+        if !is_assistant(event) || is_settled(event) || is_streaming_event(event) {
+            continue;
+        }
+        return Some((event.clone(), text_of(event)));
+    }
+    None
 }
 
 pub struct MuseClient {
@@ -485,7 +687,14 @@ fn find_turn_reply(history: &Value, sent_message_id: Option<&str>) -> Option<(Va
             return None;
         };
         let input = events[index].clone();
-        for event in events.iter().skip(index + 1) {
+        // An assistant event at the anchor index is itself a candidate: it
+        // anchors by `reply_to_message_id`, so the reply IS the anchor.
+        let start = if is_assistant(&events[index]) {
+            index
+        } else {
+            index + 1
+        };
+        for event in events.iter().skip(start) {
             if is_ready(event) {
                 return Some((event.clone(), input));
             }
@@ -534,6 +743,39 @@ impl MuseClient {
         let candidates = bootstrap.websocket_candidates();
         drop(http);
 
+        // Dial every candidate, then once more after a short pause. A dial can
+        // fail transiently (measured: the same shared ingress refused, then
+        // accepted five seconds later), and a caller has no way to tell that
+        // apart from "the VM is down".
+        //
+        // The candidates are logged with their host redacted: the URL carries a
+        // credential in its query, and the failure text is surfaced in MCP
+        // responses, which are conversation.
+        tracing::debug!(
+            target: "muse_mcp::noise",
+            candidates = candidates.len(),
+            "dialling Hatch candidates"
+        );
+        const ROUNDS: usize = 2;
+        let rounds = ROUNDS;
+        let mut failures: Vec<String> = Vec::new();
+        for round in 0..ROUNDS {
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                failures.clear();
+            }
+            for url in &candidates {
+                match HatchConnection::connect(url, &bootstrap.locale).await {
+                    Ok(connection) => {
+                        let connection = Arc::new(connection);
+                        *self.bootstrap.lock().await = Some(bootstrap);
+                        *self.connection.lock().await = Some(connection.clone());
+                        return Ok(connection);
+                    }
+                    Err(err) => failures.push(format!("{err}")),
+                }
+            }
+        }
         // Dial every candidate, then once more after a short pause. A dial can
         // fail transiently (measured: the same shared ingress refused, then
         // accepted five seconds later), and a caller has no way to tell that
@@ -992,13 +1234,17 @@ impl MuseClient {
             }
 
             // Fallback for replies without an explicit terminal status: accept
-            // once the newest assistant text is non-empty and repeats unchanged.
-            let current = newest_assistant_text(&history);
-            match (&previous_text, &current) {
+            // once the text of THIS turn's reply repeats unchanged. The
+            // candidate has to be anchored after the submitted message and not
+            // streaming, so a quiet moment mid-generation cannot be mistaken
+            // for a finished short answer, and the previous turn's reply can
+            // never be returned.
+            let current = fallback_candidate(&history, sent_message_id.as_deref());
+            match (&previous_text, current.as_ref().map(|(_, text)| text)) {
                 (Some(before), Some(now)) if before == now && !now.trim().is_empty() => {
                     stable_polls += 1;
                     if stable_polls >= 2 {
-                        if let Some(reply) = newest_assistant_event(&history) {
+                        if let Some((reply, _)) = current {
                             return Ok(AskOutcome {
                                 session_id: session,
                                 sent_message_id,
@@ -1012,7 +1258,7 @@ impl MuseClient {
                 }
                 _ => stable_polls = 0,
             }
-            previous_text = current;
+            previous_text = current.map(|(_, text)| text);
             last_seen = Some(history);
         }
         Ok(AskOutcome {
