@@ -156,7 +156,7 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         ],
         "history" => &["limit", "follow", "interval", "until-idle", "count", "json"],
         "cancel" => &[],
-        "exec" | "run" => &["timeout"],
+        "exec" | "run" => &["timeout", "ssh"],
         "sys" => &["timeout", "save", "out"],
         "fs" => &[
             "recursive", "confirm", "offset", "len", "base64", "ext", "preset",
@@ -213,7 +213,8 @@ CHAT
   muse cancel <session-id>
 
 VM ACCESS (runs through the agent, not a file API)
-  muse exec \"<command>\" [--thread N] [--timeout S]
+  muse exec \"<command>\" [--thread N] [--timeout S] [--ssh HOST]
+                                     --ssh runs it over a direct SSH connection instead
   muse sys cat|ls|find <path> [--thread N]
   muse sys raw \"<command>\" [--thread N]
 
@@ -1089,6 +1090,18 @@ async fn cmd_exec(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         .rest_joined(1)
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| anyhow!("muse exec needs a command"))?;
+    // The SSH backend is opt-in: the host has to be named. Falling back to it
+    // silently would change where a command runs without saying so.
+    //
+    // It is checked BEFORE the thread is resolved: an SSH run has no Muse
+    // conversation behind it, so resolving one would contact the gateway for a
+    // session this path cannot use, and printing "running in the primary chat"
+    // would describe something that is not happening.
+    if let Some(host) = exec_ssh_host(args) {
+        let result = sysfs::exec_ssh(&host, &command, exec_timeout(args)?).await?;
+        println!("{}", cli::render(&result.to_json()));
+        return Ok(());
+    }
     let (session_id, name) = resolve_thread(client, args).await?;
     if name.is_none() {
         eprintln!(
@@ -1105,6 +1118,18 @@ async fn cmd_exec(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     .await?;
     println!("{}", cli::render(&result.to_json()));
     Ok(())
+}
+
+/// The SSH host to use for `muse exec`, if one was named.
+///
+/// `--ssh` wins over `MUSE_SSH_HOST`; neither present means agent-shell, so an
+/// existing setup keeps running exactly where it ran before.
+fn exec_ssh_host(args: &Args) -> Option<String> {
+    args.flag("ssh")
+        .map(str::to_string)
+        .or_else(|| std::env::var("MUSE_SSH_HOST").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 async fn cmd_sys(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
@@ -1150,7 +1175,7 @@ async fn cmd_sys(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         println!(
             "{}",
             cli::render(&json!({
-                "transport": sysfs::TRANSPORT,
+                "transport": sysfs::TRANSPORT_AGENT_SHELL,
                 "staged_at": remote,
                 "local_path": local.display().to_string(),
                 "bytes": bytes.len(),
