@@ -610,6 +610,22 @@ pub struct MuseClient {
     state_path: PathBuf,
 }
 
+/// The vm_id carried by a bootstrap that is in hand.
+fn bootstrap_vm_id_from(bootstrap: &Bootstrap) -> Option<String> {
+    let id = bootstrap.vm_id();
+    if id.trim().is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// The last `count` entries, for error text that would otherwise be a wall.
+fn tail(items: &[String], count: usize) -> Vec<String> {
+    let start = items.len().saturating_sub(count);
+    items[start..].to_vec()
+}
+
 /// Result of one prompt round-trip: the gateway acknowledgement plus the
 /// assistant reply recovered from history.
 pub struct AskOutcome {
@@ -776,42 +792,79 @@ impl MuseClient {
                 }
             }
         }
-        // Dial every candidate, then once more after a short pause. A dial can
-        // fail transiently (measured: the same shared ingress refused, then
-        // accepted five seconds later), and a caller has no way to tell that
-        // apart from "the VM is down".
+        // Every candidate refused. The VM may simply be asleep — that is the
+        // difference between "this client is broken" and "nothing was listening
+        // yet", and only the gateway knows. Wake it once, then poll the dial for
+        // a bounded window instead of a single fixed pause: a cold start takes
+        // as long as it takes, and a hard-coded sleep either wastes time or lies.
         //
-        // The candidates are logged with their host redacted: the URL carries a
-        // credential in its query, and the failure text is surfaced in MCP
-        // responses, which are conversation.
-        tracing::debug!(
-            target: "muse_mcp::noise",
-            candidates = candidates.len(),
-            "dialling Hatch candidates"
-        );
-        let mut failures: Vec<String> = Vec::new();
-        for round in 0..2 {
-            if round > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                failures.clear();
+        // The vm_id comes from THIS call's bootstrap. Storing it first would be
+        // an easy fix, but the field is only written on a successful dial, so
+        // reading it back here was always `None` and the wake never happened.
+        let Some(vm_id) = bootstrap_vm_id_from(&bootstrap) else {
+            bail!(
+                "no Hatch gateway accepted the connection after {rounds} rounds, and the \
+                 bootstrap exposed no vm_id to wake: {}",
+                failures.join(" | ")
+            );
+        };
+
+        // Bound the wake call: it is an ordinary HTTP request, and a hung one
+        // must not eat the caller's whole budget on top of the dial failures
+        // that brought us here.
+        let woken = {
+            let mut http = self.http.lock().await;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), http.wake_vm(&vm_id))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!("the wake request did not answer within 10s")),
             }
+        };
+        let wake_error = woken.err().map(|err| err.to_string());
+
+        // Poll the dial while the VM comes up. The window is bounded so a real
+        // outage surfaces in seconds rather than hanging behind retries.
+        let wake_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut attempts = 0usize;
+        let mut wake_failures: Vec<String> = Vec::new();
+        while std::time::Instant::now() < wake_deadline {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            attempts += 1;
             for url in &candidates {
                 match HatchConnection::connect(url, &bootstrap.locale).await {
                     Ok(connection) => {
                         let connection = Arc::new(connection);
                         *self.bootstrap.lock().await = Some(bootstrap);
                         *self.connection.lock().await = Some(connection.clone());
+                        tracing::info!(
+                            target: "muse_mcp::noise",
+                            attempts,
+                            "connected after waking the VM"
+                        );
                         return Ok(connection);
                     }
-                    Err(err) => failures.push(format!("{err}")),
+                    Err(err) => wake_failures.push(format!("{err}")),
                 }
             }
         }
-        bail!(
-            "no Hatch gateway accepted the connection after {} candidates x 2 rounds: {}",
-            candidates.len(),
-            failures.join(" | ")
-        )
+
+        // Distinguish the two outcomes the caller can act on. Only the wake
+        // result is known here; whether the VM was asleep is not, so the text
+        // says what was observed rather than what caused it.
+        match wake_error {
+            None => bail!(
+                "the wake request was accepted but no Hatch gateway answered within 20s \
+                 ({} dial attempts after {rounds} rounds). Dial failures: {}",
+                attempts,
+                tail(&wake_failures, 3).join(" | ")
+            ),
+            Some(wake_error) => bail!(
+                "no Hatch gateway accepted the connection after {rounds} rounds and the wake \
+                 request failed: {wake_error}. Dial failures: {}",
+                failures.join(" | ")
+            ),
+        }
     }
 
     /// The cached connection if it can still serve a request, otherwise `None`.

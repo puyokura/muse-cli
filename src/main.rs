@@ -107,6 +107,7 @@ async fn run() -> Result<()> {
         "thread" => cmd_thread(&client, &args).await,
         "chat" | "ask" => cmd_chat(&client, &args).await,
         "doctor" => cmd_doctor(&client, &args, state_from_flag).await,
+        "wake" => cmd_wake(&client).await,
         "relay" => cmd_relay(&client, &args).await,
         "history" => cmd_history(&client, &args).await,
         "cancel" => cmd_cancel(&client, &args).await,
@@ -146,6 +147,7 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         "thread" => &["confirm", "json"],
         "chat" | "ask" => &["no-wait", "image", "file", "timeout", "json"],
         "doctor" => &["live", "json"],
+        "wake" => &[],
         "quota" => &["json"],
         "slash" => &["list", "json", "timeout"],
         "usage" => &["json", "timeout"],
@@ -198,6 +200,7 @@ CHAT
   muse chat --file <path> [...]      Attach a file (stored in the workspace)
   muse chat --image <path> [...]     Attach an image (viewed inline)
   muse doctor [--live] [--json]     Check state, auth, and the gateway
+  muse wake                         Wake the VM from idle sleep
   muse quota [--json]              Subscription tier, usage %, reset time, top-up
   muse slash [--list] [CMD [args]] Documented /commands: status, compact, clear, usage
   muse usage [--json]              Exact token counters plus quota fields
@@ -740,6 +743,43 @@ async fn cmd_quota(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         println!("{}", quota::summarize(&payload));
     }
     Ok(())
+}
+
+/// Wake the VM from idle sleep.
+///
+/// `/api/hatch/vm/wake` answers 400 "Invalid vm_id" unless the body carries it,
+/// so the value comes from the bootstrap instead of from the caller: the whole
+/// point of this command is not having to dig that out by hand.
+async fn cmd_wake(client: &Arc<MuseClient>) -> Result<()> {
+    let mut http = client.http_mut().await;
+    let bootstrap = http.bootstrap().await?;
+    let vm_id = bootstrap.vm_id();
+    drop(http);
+    if vm_id.trim().is_empty() {
+        bail!(
+            "the bootstrap exposed no vm_id, so there is nothing to wake; \
+             `muse doctor --live` shows what the session resolved"
+        );
+    }
+    let mut http = client.http_mut().await;
+    let result = http.wake_vm(&vm_id).await;
+    drop(http);
+    match result {
+        Ok(payload) => {
+            println!(
+                "{}",
+                cli::render(&json!({ "vm_id": vm_id, "woken": true, "payload": payload }))
+            );
+            Ok(())
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                cli::render(&json!({ "vm_id": vm_id, "woken": false, "error": err.to_string() }))
+            );
+            Err(err)
+        }
+    }
 }
 
 /// Run the health checks and summarise each layer.
@@ -1724,3 +1764,4 @@ async fn cmd_call(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     println!("{}", tools::call(client, &tool, arguments).await?);
     Ok(())
 }
+

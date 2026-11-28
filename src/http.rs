@@ -503,6 +503,26 @@ impl MuseHttp {
         Ok(value)
     }
 
+    /// Ask the VM to wake from idle sleep.
+    ///
+    /// This is a `muse.ai` route, not a Stefi one: measured, `POST` to
+    /// `hatch-api.meta.ai/api/hatch/vm/wake` answers 404 "Path not found" while
+    /// the same path on muse.ai answers 200. It needs the browser cookies, and
+    /// the body must carry `vm_id` — without it the route answers
+    /// 400 "Invalid vm_id".
+    pub async fn wake_vm(&mut self, vm_id: &str) -> Result<Value> {
+        if vm_id.trim().is_empty() {
+            bail!("cannot wake the VM: the bootstrap exposed no vm_id");
+        }
+        self.web_api(
+            "POST",
+            "/api/hatch/vm/wake",
+            Some(serde_json::json!({ "vm_id": vm_id })),
+            false,
+        )
+        .await
+    }
+
     /// Arbitrary `muse.ai` call with the stored browser cookies. The CSRF header
     /// is attached only when `csrf` is requested, because the native auth flow
     /// rejects requests that carry it outside its own window.
