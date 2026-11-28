@@ -290,6 +290,28 @@ muse sys raw "df -h" --thread mcp-lab
 
 `--thread` を省くとメインチャットで実行し、その旨を stderr に出す。
 
+### 直接 SSH（任意）
+
+VM への SSH 経路を自分で用意してある場合、`--ssh`（または `MUSE_SSH_HOST`）で
+エージェントを介さず直接実行できる。LLM ターンを消費せず、stdout・stderr・
+終了コードがそのまま返る。
+
+```
+muse exec "id; cat /etc/hostname" --ssh muse
+MUSE_SSH_HOST=muse muse exec "df -h"
+```
+
+```json
+{
+  "transport": "ssh",
+  "note": "executed over a direct SSH connection to the VM; no agent turn was spent"
+}
+```
+
+指定が無ければ従来どおり `agent-shell` のままで、暗黙のフォールバックはしない。
+`ssh` バイナリと `~/.ssh/config` のホスト定義が前提で、接続失敗は 255 ではなく
+明示的なエラー文で返る。
+
 ## ワークスペースのファイル（直接API）
 
 ```
@@ -404,15 +426,20 @@ MIME は拡張子から決める。ゲートウェイは値そのものを検証
 承認に届くには `muse service 1 ...` か `muse approvals` を使う。
 
 ```
-muse approvals                     一覧（pending と recent）
-muse approvals --json              全項目をそのまま
-muse approvals show <approval-id>  1件の詳細
-muse approvals decide <id> allow_once
-muse approvals decide <id> deny
+muse approvals                          一覧（既定は判断に必要な項目だけ）
+muse approvals --verbose                1件ずつの全項目（旧来の出力）
+muse approvals --pending-only           未判断のものだけ
+muse approvals --json                   JSON（compact が既定、--verbose で全項目）
+muse approvals show <approval-id>       1件の詳細（常に全項目）
+muse approvals decide <id>... <decision> 複数 id を1回の batch-decide で処理
 muse approvals decide <id> allow_always --confirm
 ```
 
-一覧は1行1件で、id・状態・宛先・理由を出す。
+一覧は既定で**判断に必要な項目だけ**を返す（実測で 10 件 156 KB → 5 KB）。
+`runtime_request_trace`・`resume_token`・`caller_wait_history` は一覧では落とし、
+必要なら `--verbose` か `show` で取る。
+
+1行1件で、id・状態・宛先・理由を出す。
 
 ```
 recent  5c0b8bab-... timed_out  POST ruxa.xsns.jp/api/users/show egress approval request expired
@@ -427,6 +454,9 @@ recent  5c0b8bab-... timed_out  POST ruxa.xsns.jp/api/users/show egress approval
 （MCP では `confirm: true`）を要求する。無い場合は送信前に止まる。
 
 MCP では `muse_approvals` ツールが同じことをする（action=list/show/decide）。
+`list` は既定で compact（`verbose: true` / `pending_only: true` で切替）、`decide` は
+`approval_ids` 配列を受け取り、1回の `/approvals/batch-decide` で処理する。
+単数の `approval_id` は後方互換のため残している。
 
 ## 遅いツールが他の呼び出しを止めない
 
@@ -645,7 +675,7 @@ Windows と Linux の両方でビルド・実行を実測している。macOS �
 | 項目 | Windows | Linux |
 |---|---|---|
 | ビルド | `cargo build --release` | 同左（Debian 13 / rustc 1.99.1 で実測） |
-| テスト | 155 件 green（Windows） | 156 件 green（Debian 13 / rustc 1.99.1、Unix専用1件を含む） |
+| テスト | 164 件 green（Windows） | 165 件 green（Debian 13 / rustc 1.99.1、Unix専用1件を含む） |
 | 状態ファイル | `%APPDATA%\muse-mcp\session.json` | `$XDG_CONFIG_HOME/muse-mcp/session.json`、無ければ `$HOME/.config/...` |
 | 状態の権限 | 既定の ACL | 0600（ファイル）と 0700（ディレクトリ） |
 | 保存方式 | 一時ファイル→rename | 同左 |
