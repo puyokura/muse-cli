@@ -774,11 +774,12 @@ impl MuseClient {
         );
         const ROUNDS: usize = 2;
         let rounds = ROUNDS;
+        // Keep every round's failures: clearing them left the error text
+        // describing one round as if it were the whole attempt.
         let mut failures: Vec<String> = Vec::new();
         for round in 0..ROUNDS {
             if round > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                failures.clear();
             }
             for url in &candidates {
                 match HatchConnection::connect(url, &bootstrap.locale).await {
@@ -823,15 +824,17 @@ impl MuseClient {
         };
         let wake_error = woken.err().map(|err| err.to_string());
 
-        // Poll the dial while the VM comes up. The window is bounded so a real
-        // outage surfaces in seconds rather than hanging behind retries.
+        // Poll the dial while the VM comes up, for at most 20s. This whole
+        // call can still exceed a client's own timeout (two dial rounds, then
+        // the wake, then this window), so the bound limits the damage rather
+        // than guaranteeing the caller sees our message.
         let wake_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut attempts = 0usize;
         let mut wake_failures: Vec<String> = Vec::new();
         while std::time::Instant::now() < wake_deadline {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            attempts += 1;
             for url in &candidates {
+                attempts += 1;
                 match HatchConnection::connect(url, &bootstrap.locale).await {
                     Ok(connection) => {
                         let connection = Arc::new(connection);

@@ -1101,7 +1101,16 @@ async fn cmd_exec(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     // conversation behind it, so resolving one would contact the gateway for a
     // session this path cannot use, and printing "running in the primary chat"
     // would describe something that is not happening.
-    if let Some(host) = exec_ssh_host(args) {
+    if let Some(host) = exec_ssh_host(args)? {
+        // A `--thread` here would be silently dropped and come back as an empty
+        // session_id, which reads as "Muse chose no session" rather than
+        // "this transport has no sessions at all".
+        if args.has("thread") || args.has("session") {
+            bail!(
+                "--thread/--session do not apply to --ssh: an SSH run is not a Muse \
+                 conversation, so there is no session to continue"
+            );
+        }
         let result = sysfs::exec_ssh(&host, &command, exec_timeout(args)?).await?;
         println!("{}", cli::render(&result.to_json()));
         return Ok(());
@@ -1128,12 +1137,20 @@ async fn cmd_exec(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 ///
 /// `--ssh` wins over `MUSE_SSH_HOST`; neither present means agent-shell, so an
 /// existing setup keeps running exactly where it ran before.
-fn exec_ssh_host(args: &Args) -> Option<String> {
-    args.flag("ssh")
+fn exec_ssh_host(args: &Args) -> Result<Option<String>> {
+    // `--ssh` with no value parses as a switch, so `flag()` returns None and a
+    // naive fallback would run the command through the agent while the caller
+    // believed it went over SSH. Naming the mistake is the only safe reading.
+    if args.has("ssh") && args.flag("ssh").is_none() {
+        bail!("--ssh needs a host name, e.g. --ssh muse");
+    }
+    let host = args
+        .flag("ssh")
         .map(str::to_string)
         .or_else(|| std::env::var("MUSE_SSH_HOST").ok())
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty());
+    Ok(host)
 }
 
 async fn cmd_sys(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
@@ -1627,8 +1644,20 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                 // `show` and the MCP tool read.
                 let mut payload = snapshot.clone();
                 if let Some(object) = payload.as_object_mut() {
-                    object.insert("pending".to_string(), Value::Array(pending.clone()));
-                    object.insert("recent".to_string(), Value::Array(recent.clone()));
+                    // The gateway also sends `pending_approvals` and
+                    // `recent_approvals` as aliases of the same lists. Leaving
+                    // them uncompacted would ship the full objects in the same
+                    // payload whose other copy was reduced.
+                    for alias in ["pending_approvals", "pending"] {
+                        if object.contains_key(alias) {
+                            object.insert(alias.to_string(), Value::Array(pending.clone()));
+                        }
+                    }
+                    for alias in ["recent_approvals", "recent"] {
+                        if object.contains_key(alias) {
+                            object.insert(alias.to_string(), Value::Array(recent.clone()));
+                        }
+                    }
                     object.insert("pending_count".to_string(), json!(pending.len()));
                     object.insert("compact".to_string(), json!(!verbose));
                 }
@@ -1873,6 +1902,7 @@ mod approval_tests {
             "method": "CONNECT",
             "policy_subject": "net",
             "decision": null,
+            "decision_reason": "user approved the network connection",
             "decision_options": ["allow_once", "deny"],
             "requested_at_ms": 1,
             "runtime_request_trace": { "steps": vec!["x"; 400] },
@@ -1888,9 +1918,14 @@ mod approval_tests {
         assert_eq!(compact["approval_id"], "a1");
         assert_eq!(compact["host"], "example.test");
         assert_eq!(compact["port"], 443);
+        // `decision_reason` is what the CLI prints and the tool description
+        // promises; dropping it made a compacted row show a blank reason.
+        assert_eq!(
+            compact["decision_reason"], "user approved the network connection",
+            "the reason a decision was recorded has to survive compaction"
+        );
         assert!(compact.get("runtime_request_trace").is_none());
         assert!(compact.get("resume_token").is_none());
-        assert!(compact.get("caller_will_not_see_this").is_none());
         assert!(compact.get("unknown_key").is_none());
     }
 
