@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 /// with a value) by shape alone, so this list is authoritative. Without it,
 /// `muse chat --no-wait "prompt"` consumed the prompt as the value of
 /// `--no-wait` and the command then reported "needs a prompt".
-const BOOLEAN_SWITCHES: [&str; 10] = [
+const BOOLEAN_SWITCHES: [&str; 12] = [
     "confirm",
     "csrf",
     "follow",
@@ -32,6 +32,8 @@ const BOOLEAN_SWITCHES: [&str; 10] = [
     "base64",
     "help",
     "json-stdin",
+    "verbose",
+    "pending-only",
 ];
 
 pub fn is_boolean_switch(name: &str) -> bool {

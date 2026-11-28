@@ -53,7 +53,14 @@ pub fn definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "show", "decide"], "description": "Defaults to list" },
-                    "approval_id": { "type": "string", "description": "Required for show and decide" },
+                    "approval_id": { "type": "string", "description": "Required for show; on decide, one id (approval_ids is the batch form)" },
+                    "approval_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "decide: several ids resolved by ONE /approvals/batch-decide request. Deciding a page of twenty-odd network approvals one call at a time timed out at 45 s in practice."
+                    },
+                    "verbose": { "type": "boolean", "description": "list: return the whole approval objects instead of the decision-relevant fields (default false)" },
+                    "pending_only": { "type": "boolean", "description": "list: omit recent, so only what still needs a decision is returned" },
                     "decision": {
                         "type": "string",
                         "enum": ["allow_once", "allow_session", "allow_today", "allow_always", "auto_allow", "deny", "deny_always"],
@@ -568,12 +575,20 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         .get("limit")
                         .and_then(Value::as_u64)
                         .unwrap_or(20) as usize;
-                    let pending: Vec<Value> = snapshot
+                    // Compact is the default: a list answer exists to be read,
+                    // and the full objects measured 156 KB for ten entries,
+                    // dominated by trace/checkpoint fields that decide nothing.
+                    let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false);
+                    let pending_only = args
+                        .get("pending_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut pending: Vec<Value> = snapshot
                         .get("pending")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
-                    let recent: Vec<Value> = snapshot
+                    let mut recent: Vec<Value> = snapshot
                         .get("recent")
                         .and_then(Value::as_array)
                         .cloned()
@@ -581,12 +596,20 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         .into_iter()
                         .take(limit)
                         .collect();
+                    if pending_only {
+                        recent.clear();
+                    }
+                    if !verbose {
+                        pending = pending.iter().map(crate::compact_approval).collect();
+                        recent = recent.iter().map(crate::compact_approval).collect();
+                    }
                     Ok(pretty(json!({
                         "emitted_at_ms": snapshot.get("emitted_at_ms").cloned().unwrap_or(Value::Null),
                         "next_cursor": snapshot.get("next_cursor").cloned().unwrap_or(Value::Null),
                         "pending_count": pending.len(),
                         "pending": pending,
                         "recent": recent,
+                        "compact": !verbose,
                     })))
                 }
                 "show" => {
@@ -610,7 +633,44 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     Ok(pretty(approval))
                 }
                 "decide" => {
-                    let approval_id = required_str(&args, "approval_id")?;
+                    // A run of approvals (a page of network connections is
+                    // twenty-odd) has to go in ONE batch request. Calling this
+                    // once per id timed out at 45 s in practice.
+                    let mut ids: Vec<String> = Vec::new();
+                    match args.get("approval_ids") {
+                        None => {}
+                        // A bare string is a caller mistake worth naming, not a
+                        // value to ignore: ignoring it would decide nothing and
+                        // still report success.
+                        Some(Value::String(one)) => ids.push(one.clone()),
+                        Some(Value::Array(list)) => {
+                            for value in list {
+                                let id = value.as_str().ok_or_else(|| {
+                                    anyhow!("approval_ids must contain only strings")
+                                })?;
+                                ids.push(id.to_string());
+                            }
+                        }
+                        Some(other) => bail!(
+                            "approval_ids must be an array of strings, not {other}"
+                        ),
+                    }
+                    if let Some(single) = args.get("approval_id").and_then(Value::as_str) {
+                        ids.push(single.to_string());
+                    }
+                    // Trim and deduplicate: the same id twice in one batch
+                    // would be decided twice, and the second result overwrites
+                    // the first for no reason.
+                    ids = ids
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    let mut seen = std::collections::HashSet::new();
+                    ids.retain(|id| seen.insert(id.clone()));
+                    if ids.is_empty() {
+                        bail!("decide needs approval_id or approval_ids");
+                    }
                     let decision = required_str(&args, "decision")?;
                     if !crate::DECISIONS.contains(&decision.as_str()) {
                         bail!(
@@ -618,18 +678,19 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             crate::DECISIONS.join(", ")
                         );
                     }
-                    let passive = matches!(decision.as_str(), "allow_once" | "deny");
-                    if !passive && !args.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
+                    if !crate::is_passive_decision(&decision)
+                        && !args.get("confirm").and_then(Value::as_bool).unwrap_or(false)
+                    {
                         bail!(
                             "{decision} grants access beyond this one call; pass confirm=true. \
                              Use allow_once for a single request."
                         );
                     }
-                    let result = client
-                        .decide_approvals(json!([
-                            { "approval_id": approval_id, "decision": decision }
-                        ]))
-                        .await?;
+                    let decisions: Vec<Value> = ids
+                        .iter()
+                        .map(|id| json!({ "approval_id": id, "decision": decision }))
+                        .collect();
+                    let result = client.decide_approvals(Value::Array(decisions)).await?;
                     Ok(pretty(crate::decide_summary(&result)))
                 }
                 other => bail!("unknown approvals action {other}; expected list/show/decide"),

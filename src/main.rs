@@ -165,7 +165,7 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         "settings" => &["json"],
         "raw" => &["method", "out", "timeout", "json", "json-file", "set"],
         "rpc" | "service" => &["json", "json-file", "set", "confirm"],
-        "approvals" => &["json", "confirm", "limit"],
+        "approvals" => &["json", "confirm", "limit", "verbose", "pending-only"],
         "web" => &["csrf", "json", "json-file", "set"],
         "call" => &["json", "json-file", "set"],
         _ => return Ok(()),
@@ -204,7 +204,11 @@ CHAT
   muse quota [--json]              Subscription tier, usage %, reset time, top-up
   muse slash [--list] [CMD [args]] Documented /commands: status, compact, clear, usage
   muse usage [--json]              Exact token counters plus quota fields
-  muse approvals [list|show|decide]  List or decide agent approvals
+  muse approvals list [--verbose] [--pending-only] [--json]
+                                     Compact list by default; --verbose for the full objects
+  muse approvals show <id>           One approval, complete
+  muse approvals decide <id>... <decision> [--confirm]
+                                     One or many ids in a single batch request
   muse ask <prompt...>               Alias of chat
   muse threads [--all]               List primary chat and sub-chats
   muse thread new <name> [prompt...] Create a sub-chat
@@ -1594,18 +1598,41 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     match action.as_str() {
         "list" => {
             let snapshot = client.approvals().await?;
-            let pending = snapshot
+            let verbose = args.has("verbose");
+            let pending_only = args.has("pending-only");
+            let mut pending = snapshot
                 .get("pending")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let recent = snapshot
+            let mut recent = snapshot
                 .get("recent")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            if pending_only {
+                recent.clear();
+            }
+            // Compact unless the caller asked for the whole object: a list
+            // answer exists to be read, and the full objects were 156 KB for
+            // ten entries.
+            if !verbose {
+                pending = pending.iter().map(compact_approval).collect();
+                recent = recent.iter().map(compact_approval).collect();
+            }
             if args.has("json") {
-                println!("{}", cli::render(&snapshot));
+                // Start from the gateway's own envelope and replace the two
+                // lists: rebuilding from four keys silently dropped every other
+                // top-level field, including the `pending_approvals` alias that
+                // `show` and the MCP tool read.
+                let mut payload = snapshot.clone();
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("pending".to_string(), Value::Array(pending.clone()));
+                    object.insert("recent".to_string(), Value::Array(recent.clone()));
+                    object.insert("pending_count".to_string(), json!(pending.len()));
+                    object.insert("compact".to_string(), json!(!verbose));
+                }
+                println!("{}", cli::render(&payload));
                 return Ok(());
             }
             if pending.is_empty() && recent.is_empty() {
@@ -1631,12 +1658,15 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             Ok(())
         }
         "decide" => {
-            let approval_id = args
-                .positional_opt(2)
-                .ok_or_else(|| anyhow!("muse approvals decide needs an approval id"))?;
-            let decision = args
-                .positional_opt(3)
-                .ok_or_else(|| anyhow!("muse approvals decide needs a decision"))?;
+            // One decision applied to every id on the command line. Every
+            // decision goes in a single /approvals/batch-decide request: the
+            // per-id round trip is what timed out at 45 s when a caller looped
+            // over 20-odd network approvals.
+            let ids: Vec<String> = args.positionals.iter().skip(2).cloned().collect();
+            if ids.len() < 2 {
+                bail!("muse approvals decide needs one or more approval ids and a decision");
+            }
+            let (decision, ids) = (ids.last().cloned().unwrap(), &ids[..ids.len() - 1]);
             validate_decision(&decision)?;
             if !args.has("confirm") && !is_passive_decision(&decision) {
                 bail!(
@@ -1644,14 +1674,54 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                      Use allow_once for a single request."
                 );
             }
-            let result = client
-                .decide_approvals(json!([{ "approval_id": approval_id, "decision": decision }]))
-                .await?;
+            let decisions: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({ "approval_id": id, "decision": decision }))
+                .collect();
+            let result = client.decide_approvals(Value::Array(decisions)).await?;
             println!("{}", cli::render(&decide_summary(&result)));
             Ok(())
         }
         other => bail!("unknown approvals action {other}; expected list/show/decide"),
     }
+}
+
+/// Fields a caller needs to judge an approval, in the order they matter.
+///
+/// `action="list"` used to return the whole approval object. Ten of those came
+/// to 156 KB in one measured payload, dominated by `runtime_request_trace`,
+/// `resume_token`, and `caller_wait_history` — none of which decide anything.
+/// The full object stays available through `show`.
+pub(crate) const APPROVAL_FIELDS: [&str; 14] = [
+    "approval_id",
+    "status",
+    "policy_subject",
+    "binary_path",
+    "host",
+    "port",
+    "path",
+    "method",
+    "decision",
+    "decision_reason",
+    "decision_options",
+    "reason",
+    "requested_at_ms",
+    "request_expires_at_ms",
+];
+
+/// Reduce one approval to the decision-relevant fields that are actually present.
+///
+/// Absent fields are omitted rather than emitted as null: a null reads as "the
+/// gateway said null", which is a different claim from "this approval has no
+/// host", and the difference matters when the caller is deciding what to allow.
+pub(crate) fn compact_approval(entry: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for name in APPROVAL_FIELDS {
+        if let Some(value) = entry.get(name) {
+            out.insert(name.to_string(), value.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 /// Decisions that only affect the request already waiting.
@@ -1790,3 +1860,63 @@ async fn cmd_call(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    fn entry() -> Value {
+        json!({
+            "approval_id": "a1",
+            "status": "pending",
+            "host": "example.test",
+            "port": 443,
+            "method": "CONNECT",
+            "policy_subject": "net",
+            "decision": null,
+            "decision_options": ["allow_once", "deny"],
+            "requested_at_ms": 1,
+            "runtime_request_trace": { "steps": vec!["x"; 400] },
+            "resume_token": { "checkpoint_blob": "y".repeat(2000) },
+            "caller_wait_history": vec![json!({"a": 1}); 50],
+            "unknown_key": "dropped",
+        })
+    }
+
+    #[test]
+    fn compact_keeps_the_fields_that_decide_and_drops_the_rest() {
+        let compact = compact_approval(&entry());
+        assert_eq!(compact["approval_id"], "a1");
+        assert_eq!(compact["host"], "example.test");
+        assert_eq!(compact["port"], 443);
+        assert!(compact.get("runtime_request_trace").is_none());
+        assert!(compact.get("resume_token").is_none());
+        assert!(compact.get("caller_will_not_see_this").is_none());
+        assert!(compact.get("unknown_key").is_none());
+    }
+
+    // An absent field is omitted, not turned into null: null would claim the
+    // gateway said "no host", which is a different statement.
+    #[test]
+    fn compact_omits_absent_fields_instead_of_nulling_them() {
+        let compact = compact_approval(&json!({"approval_id": "a1", "status": "pending"}));
+        assert_eq!(compact["approval_id"], "a1");
+        assert!(compact.get("host").is_none(), "absent stays absent");
+        // A field the gateway really reported as null is kept, because that is
+        // a real value it chose to send.
+        let with_null = compact_approval(&json!({"approval_id": "a1", "decision": null}));
+        assert!(with_null.get("decision").is_some());
+        assert!(with_null["decision"].is_null());
+    }
+
+    #[test]
+    fn compact_is_substantially_smaller() {
+        let full = serde_json::to_string(&entry()).expect("json");
+        let small = serde_json::to_string(&compact_approval(&entry())).expect("json");
+        assert!(
+            small.len() * 10 < full.len(),
+            "compaction should be an order of magnitude: {} vs {}",
+            small.len(),
+            full.len()
+        );
+    }
+}
