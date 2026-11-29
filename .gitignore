@@ -8,8 +8,9 @@ relay-audit.jsonl
 # Host-specific MCP registration (absolute local paths)
 .dsh/
 
-# Private app artifact under analysis
+# Private app artifacts under analysis (the newest pair lives in apk/)
 *.apk
+*.apkm
 
 # Scratch work and generated analysis
 work/
