@@ -165,7 +165,16 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         "settings" => &["json"],
         "raw" => &["method", "out", "timeout", "json", "json-file", "set"],
         "rpc" | "service" => &["json", "json-file", "set", "confirm"],
-        "approvals" => &["json", "confirm", "limit", "verbose", "pending-only"],
+        "approvals" => &[
+            "json",
+            "confirm",
+            "limit",
+            "verbose",
+            "pending-only",
+            "all",
+            "subject",
+            "dry-run",
+        ],
         "web" => &["csrf", "json", "json-file", "set"],
         "call" => &["json", "json-file", "set"],
         _ => return Ok(()),
@@ -209,6 +218,10 @@ CHAT
   muse approvals show <id>           One approval, complete
   muse approvals decide <id>... <decision> [--confirm]
                                      One or many ids in a single batch request
+  muse approvals decide --all <decision> [--confirm] [--dry-run]
+                                     Every pending approval, one batch request
+  muse approvals decide --all --subject tool.hooks <decision>
+                                     Only pending approvals of that policy subject
   muse ask <prompt...>               Alias of chat
   muse threads [--all]               List primary chat and sub-chats
   muse thread new <name> [prompt...] Create a sub-chat
@@ -1687,20 +1700,27 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             Ok(())
         }
         "decide" => {
-            // One decision applied to every id on the command line. Every
-            // decision goes in a single /approvals/batch-decide request: the
-            // per-id round trip is what timed out at 45 s when a caller looped
-            // over 20-odd network approvals.
+            // Two ways in: name the ids, or name a subset of the pending queue
+            // by policy_subject. Both end in ONE /approvals/batch-decide, since
+            // a per-id round trip is what timed out at 45 s.
             let ids: Vec<String> = args.positionals.iter().skip(2).cloned().collect();
+            let bulk = args.has("all") || !args.flag_all("subject").is_empty();
+            if bulk {
+                return bulk_decide(client, args, &ids).await;
+            }
             if ids.len() < 2 {
-                bail!("muse approvals decide needs one or more approval ids and a decision");
+                bail!(
+                    "muse approvals decide needs <id>... <decision>, or --all [--subject S] <decision>"
+                );
             }
             let (decision, ids) = (ids.last().cloned().unwrap(), &ids[..ids.len() - 1]);
             validate_decision(&decision)?;
-            if !args.has("confirm") && !is_passive_decision(&decision) {
+            // Named ids are an explicit, countable selection, so only the
+            // standing-access rule applies here.
+            if !is_passive_decision(&decision) && !args.has("confirm") {
                 bail!(
-                    "{decision} grants access beyond this one call; pass --confirm. \
-                     Use allow_once for a single request."
+                    "{decision} grants access beyond the one request that is waiting; pass \
+                     --confirm. Use allow_once for a single request."
                 );
             }
             let decisions: Vec<Value> = ids
@@ -1751,6 +1771,314 @@ pub(crate) fn compact_approval(entry: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+
+    fn entry(id: &str, subject: &str) -> Value {
+        json!({ "approval_id": id, "status": "pending", "policy_subject": subject })
+    }
+
+    #[test]
+    fn everything_is_selected_when_no_subject_is_named() {
+        let snapshot = json!({
+            "pending": [entry("a", "tool.hooks"), entry("b", "runtime.detached_exec")]
+        });
+        let targets = select_pending(&snapshot, &[]);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].approval_id, "a");
+    }
+
+    // A filter must not widen: naming one subject and getting the rest decided
+    // is the failure this feature has to make impossible.
+    #[test]
+    fn a_subject_filter_selects_only_that_subject() {
+        let snapshot = json!({
+            "pending": [
+                entry("a", "tool.hooks"),
+                entry("b", "runtime.detached_exec"),
+                entry("c", "tool.hooks"),
+            ]
+        });
+        let targets = select_pending(&snapshot, &["tool.hooks".to_string()]);
+        assert_eq!(
+            targets.iter().map(|t| t.approval_id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+    }
+
+    #[test]
+    fn several_subjects_select_the_union() {
+        let snapshot = json!({
+            "pending": [entry("a", "tool.hooks"), entry("b", "other"), entry("c", "tool.exec")]
+        });
+        let targets = select_pending(
+            &snapshot,
+            &["tool.hooks".to_string(), "tool.exec".to_string()],
+        );
+        assert_eq!(targets.len(), 2);
+    }
+
+    #[test]
+    fn the_alias_key_is_read_when_pending_is_absent() {
+        let snapshot = json!({ "pending_approvals": [entry("a", "tool.hooks")] });
+        assert_eq!(select_pending(&snapshot, &[]).len(), 1);
+    }
+
+    #[test]
+    fn entries_without_an_id_are_skipped_rather_than_decided_blindly() {
+        let snapshot = json!({
+            "pending": [json!({"policy_subject": "tool.hooks"}), entry("b", "tool.hooks")]
+        });
+        let targets = select_pending(&snapshot, &[]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].approval_id, "b");
+    }
+
+    #[test]
+    fn the_breakdown_counts_by_subject() {
+        let targets = select_pending(
+            &json!({"pending": [
+                entry("a", "tool.hooks"),
+                entry("b", "tool.hooks"),
+                entry("c", "release"),
+                json!({"approval_id": "d"}),
+            ]}),
+            &[],
+        );
+        let breakdown = bulk_breakdown(&targets);
+        assert_eq!(breakdown["tool.hooks"], 2);
+        assert_eq!(breakdown["release"], 1);
+        assert_eq!(breakdown["(none)"], 1);
+    }
+
+    // `decided` used to count rows, so a batch where every entry failed still
+    // reported a positive number and read as success.
+    #[test]
+    fn decided_counts_successes_not_attempts() {
+        let result = json!({
+            "results": [
+                {"approval_id": "a", "success": true},
+                {"approval_id": "b", "success": false, "error": {"code": "not_found"}},
+                {"approval_id": "c", "success": false, "error": {"code": "not_found"}},
+            ]
+        });
+        let summary = decide_summary(&result);
+        assert_eq!(summary["attempted"], 3);
+        assert_eq!(summary["decided"], 1);
+        assert_eq!(summary["failed"], 2);
+    }
+
+    #[test]
+    fn the_decisions_array_carries_one_row_per_target() {
+        let targets = select_pending(&json!({"pending": [entry("a", "x"), entry("b", "y")]}), &[]);
+        let decisions = bulk_decisions(&targets, "allow_once");
+        let rows = decisions.as_array().expect("array");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["approval_id"], "a");
+        assert_eq!(rows[0]["decision"], "allow_once");
+    }
+}
+
+/// Whether this run may send decisions without `--confirm`.
+///
+/// Two separate questions, because "passive" bounds how long a grant lasts and
+/// says nothing about how many decisions nobody read:
+///
+/// - a non-passive decision always needs `--confirm`, whatever the selection;
+/// - a selection with no `--subject` filter needs `--confirm` even for a
+///   passive one. Sweeping the whole queue is the one shape where a single flag
+///   can approve twenty-odd unseen requests, and the queue exists so somebody
+///   looks at it.
+///
+/// A `--subject` names what is being granted, so `allow_once` there stays
+/// unconfirmed: that is a reviewable, bounded act rather than a sweep.
+pub(crate) fn bulk_needs_confirm(decision: &str, subjects: &[String]) -> bool {
+    !is_passive_decision(decision) || subjects.is_empty()
+}
+
+/// The confirm gate, shared by the id path and the bulk path.
+pub(crate) fn validate_confirm(args: &Args, decision: &str, subjects: &[String]) -> Result<()> {
+    if !bulk_needs_confirm(decision, subjects) || args.has("confirm") {
+        return Ok(());
+    }
+    if is_passive_decision(decision) {
+        bail!(
+            "deciding the whole pending queue needs --confirm even for {decision}, because \
+             it applies to every waiting request at once. Narrow it with --subject, or pass \
+             --confirm to approve them all."
+        );
+    }
+    bail!(
+        "{decision} grants access beyond the one request that is waiting; pass --confirm. \
+         Use allow_once for a single request."
+    );
+}
+
+/// Apply one decision to every selected pending approval.
+///
+/// `--dry-run` answers the same shape without sending anything, because the
+/// selection is the part a caller cannot check by reading a single id.
+async fn bulk_decide(client: &Arc<MuseClient>, args: &Args, rest: &[String]) -> Result<()> {
+    let decision = rest
+        .last()
+        .cloned()
+        .ok_or_else(|| anyhow!("muse approvals decide --all needs a decision"))?;
+    validate_decision(&decision)?;
+    let subjects = args.flag_all("subject");
+    validate_confirm(args, &decision, &subjects)?;
+
+    let snapshot = client.approvals().await?;
+    let targets = select_pending(&snapshot, &subjects);
+    let dry_run = args.has("dry-run");
+    let breakdown = bulk_breakdown(&targets);
+    let unusable = count_unusable_pending(&snapshot);
+
+    if targets.is_empty() {
+        println!(
+            "{}",
+            cli::render(&json!({
+                "selected": 0,
+                "decision": decision,
+                "subjects": subjects,
+                "by_policy_subject": breakdown,
+                "attempted": 0,
+                "decided": 0,
+                "failed": 0,
+                "unusable": unusable,
+                "dry_run": dry_run,
+                "note": if unusable > 0 {
+                    "no selectable pending approval matched; some entries carry no approval_id"
+                } else {
+                    "no pending approval matched the selection"
+                },
+            }))
+        );
+        return Ok(());
+    }
+
+    if dry_run {
+        let ids: Vec<&str> = targets.iter().map(|t| t.approval_id.as_str()).collect();
+        println!(
+            "{}",
+            cli::render(&json!({
+                "selected": targets.len(),
+                "decision": decision,
+                "subjects": subjects,
+                "by_policy_subject": breakdown,
+                "approval_ids": ids,
+                "attempted": 0,
+                "decided": 0,
+                "failed": 0,
+                "unusable": unusable,
+                "dry_run": true,
+            }))
+        );
+        return Ok(());
+    }
+
+    let result = client
+        .decide_approvals(bulk_decisions(&targets, &decision))
+        .await?;
+    let mut summary = decide_summary(&result);
+    if let Some(object) = summary.as_object_mut() {
+        object.insert("selected".to_string(), json!(targets.len()));
+        object.insert("subjects".to_string(), json!(subjects));
+        object.insert("by_policy_subject".to_string(), breakdown);
+        object.insert("unusable".to_string(), json!(unusable));
+        object.insert("dry_run".to_string(), json!(false));
+    }
+    println!("{}", cli::render(&summary));
+    let failed = summary.get("failed").and_then(Value::as_u64).unwrap_or(0);
+    if failed > 0 {
+        // The JSON is already on stdout; the exit code is what a script reads,
+        // and a partially applied batch is not success.
+        bail!(
+            "{failed} of {} approvals were not decided; the summary above lists which, and \
+             re-running would re-apply the ones that did succeed",
+            summary.get("attempted").and_then(Value::as_u64).unwrap_or(0)
+        );
+    }
+    Ok(())
+}
+
+/// One pending approval, reduced to what a bulk decision needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BulkTarget {
+    pub approval_id: String,
+    pub policy_subject: String,
+}
+
+/// Select the pending approvals a bulk decision applies to.
+///
+/// `subjects` empty means every pending approval. Selection is deliberate: a
+/// bulk approve that silently widened to something the caller did not name
+/// would grant access nobody asked for, so the filter is applied on the value
+/// the gateway actually recorded rather than on anything inferred.
+pub(crate) fn count_unusable_pending(snapshot: &Value) -> usize {
+    let pending: Vec<Value> = ["pending", "pending_approvals"]
+        .iter()
+        .find_map(|key| snapshot.get(key).and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    pending
+        .iter()
+        .filter(|entry| entry.get("approval_id").and_then(Value::as_str).is_none())
+        .count()
+}
+
+pub(crate) fn select_pending(snapshot: &Value, subjects: &[String]) -> Vec<BulkTarget> {
+    let pending: Vec<Value> = ["pending", "pending_approvals"]
+        .iter()
+        .find_map(|key| snapshot.get(key).and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    pending
+        .iter()
+        .filter_map(|entry| {
+            let approval_id = entry.get("approval_id").and_then(Value::as_str)?;
+            let policy_subject = entry
+                .get("policy_subject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !subjects.is_empty() && !subjects.iter().any(|want| want == &policy_subject) {
+                return None;
+            }
+            Some(BulkTarget {
+                approval_id: approval_id.to_string(),
+                policy_subject,
+            })
+        })
+        .collect()
+}
+
+/// Count the selected targets by `policy_subject`, so a caller can see exactly
+/// what a bulk decision is about to touch before it is sent.
+pub(crate) fn bulk_breakdown(targets: &[BulkTarget]) -> Value {
+    let mut counts = serde_json::Map::new();
+    for target in targets {
+        let key = if target.policy_subject.is_empty() {
+            "(none)".to_string()
+        } else {
+            target.policy_subject.clone()
+        };
+        let next = counts.get(&key).and_then(Value::as_u64).unwrap_or(0) + 1;
+        counts.insert(key, json!(next));
+    }
+    Value::Object(counts)
+}
+
+/// Build the `decisions` array for one bulk decision.
+pub(crate) fn bulk_decisions(targets: &[BulkTarget], decision: &str) -> Value {
+    Value::Array(
+        targets
+            .iter()
+            .map(|target| json!({ "approval_id": target.approval_id, "decision": decision }))
+            .collect(),
+    )
 }
 
 /// Decisions that only affect the request already waiting.
@@ -1852,7 +2180,16 @@ pub(crate) fn decide_summary(result: &Value) -> Value {
             })
         })
         .collect();
-    json!({ "decided": rows.len(), "results": rows })
+    let succeeded = rows
+        .iter()
+        .filter(|row| row.get("success").and_then(Value::as_bool) == Some(true))
+        .count();
+    json!({
+        "attempted": rows.len(),
+        "decided": succeeded,
+        "failed": rows.len() - succeeded,
+        "results": rows,
+    })
 }
 
 /// Call a route on a specific gateway service (`muse rpc` always uses the

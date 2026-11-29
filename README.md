@@ -432,6 +432,11 @@ muse approvals --pending-only           未判断のものだけ
 muse approvals --json                   JSON（compact が既定、--verbose で全項目）
 muse approvals show <approval-id>       1件の詳細（常に全項目）
 muse approvals decide <id>... <decision> 複数 id を1回の batch-decide で処理
+muse approvals decide --all <decision>   pending 全件を1回で処理
+muse approvals decide --all --subject tool.hooks <decision>
+                                         policy_subject で絞って一括処理
+muse approvals decide --all allow_once --dry-run
+                                         送信せず、対象件数と内訳だけ返す
 muse approvals decide <id> allow_always --confirm
 ```
 
@@ -453,7 +458,24 @@ recent  5c0b8bab-... timed_out  POST ruxa.xsns.jp/api/users/show egress approval
 `allow_once` と `deny` 以外は、待っている要求の外へ効力が及ぶ。そのため `--confirm`
 （MCP では `confirm: true`）を要求する。無い場合は送信前に止まる。
 
+一括は `--all` と `--subject`（複数指定可）で対象を選ぶ。選択は gateway が記録した
+`policy_subject` の値だけで行い、指定が無ければ pending 全件が対象になる。
+
+`--subject` を省いた全件処理は、`allow_once` / `deny` でも `--confirm` が必要。
+対象を絞らずに待機中の要求をまとめて通すのは、1つのフラグで未読の承認を何十件も
+通すことになるため。`--subject` を指定した一括は対象が名指しされているので、
+`allow_once` / `deny` なら確認なしで通る。`allow_once` / `deny` 以外はどちらの経路でも
+`--confirm` が要る。
+
+`--dry-run` は**送信せずに**対象を解決し、件数・内訳・id を返す。実送信は別の呼び出しに
+なるので、その間にキューが変われば対象も変わる（プレビューであって予約ではない）。
+
+部分失敗では `attempted` / `decided`（成功数）/ `failed` を返し、`failed` が 1 以上なら
+終了コードは 0 以外になる。再実行すると成功済みの分も再適用になるので、
+出力の `results` を見て残りだけを指定する。
+
 MCP では `muse_approvals` ツールが同じことをする（action=list/show/decide）。
+一括は `all_pending: true` / `policy_subject: [...]` / `dry_run: true` で同じ選択をする。
 `list` は既定で compact（`verbose: true` / `pending_only: true` で切替）、`decide` は
 `approval_ids` 配列を受け取り、1回の `/approvals/batch-decide` で処理する。
 単数の `approval_id` は後方互換のため残している。
@@ -675,7 +697,7 @@ Windows と Linux の両方でビルド・実行を実測している。macOS �
 | 項目 | Windows | Linux |
 |---|---|---|
 | ビルド | `cargo build --release` | 同左（Debian 13 / rustc 1.99.1 で実測） |
-| テスト | 164 件 green（Windows） | 165 件 green（Debian 13 / rustc 1.99.1、Unix専用1件を含む） |
+| テスト | 173 件 green（Windows） | 174 件 green（Debian 13 / rustc 1.99.1、Unix専用1件を含む） |
 | 状態ファイル | `%APPDATA%\muse-mcp\session.json` | `$XDG_CONFIG_HOME/muse-mcp/session.json`、無ければ `$HOME/.config/...` |
 | 状態の権限 | 既定の ACL | 0600（ファイル）と 0700（ディレクトリ） |
 | 保存方式 | 一時ファイル→rename | 同左 |
