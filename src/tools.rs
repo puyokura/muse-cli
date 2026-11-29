@@ -61,6 +61,13 @@ pub fn definitions() -> Vec<Value> {
                     },
                     "verbose": { "type": "boolean", "description": "list: return the whole approval objects instead of the decision-relevant fields (default false)" },
                     "pending_only": { "type": "boolean", "description": "list: omit recent, so only what still needs a decision is returned" },
+                    "all_pending": { "type": "boolean", "description": "decide: apply the decision to every pending approval, in one batch request. Requires confirm=true unless the decision is allow_once or deny." },
+                    "policy_subject": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "decide with all_pending: only pending approvals whose policy_subject matches one of these (tool.exec, tool.hooks, runtime.detached_exec, ...). Omit to select all."
+                    },
+                    "dry_run": { "type": "boolean", "description": "decide: resolve the selection and report what would be decided, without sending it" },
                     "decision": {
                         "type": "string",
                         "enum": ["allow_once", "allow_session", "allow_today", "allow_always", "auto_allow", "deny", "deny_always"],
@@ -633,6 +640,91 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     Ok(pretty(approval))
                 }
                 "decide" => {
+                    // Selecting the pending queue is the one bulk path that
+                    // needs the snapshot first, so it is handled before the id
+                    // parsing.
+                    let bulk = args
+                        .get("all_pending")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || args
+                            .get("policy_subject")
+                            .and_then(Value::as_array)
+                            .map(|list| !list.is_empty())
+                            .unwrap_or(false);
+                    if bulk {
+                        let decision = required_str(&args, "decision")?;
+                        if !crate::DECISIONS.contains(&decision.as_str()) {
+                            bail!(
+                                "unknown decision `{decision}`; expected one of {}",
+                                crate::DECISIONS.join(", ")
+                            );
+                        }
+                        let subjects: Vec<String> = args
+                            .get("policy_subject")
+                            .and_then(Value::as_array)
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        // The same rule the CLI applies: a sweep of the whole queue
+                        // needs confirm even for a passive decision, a named subject
+                        // does not.
+                        if crate::bulk_needs_confirm(&decision, &subjects)
+                            && !args.get("confirm").and_then(Value::as_bool).unwrap_or(false)
+                        {
+                            bail!(
+                                "{decision} on {} needs confirm=true: sweeping the whole queue \
+                                 grants every waiting request at once. Narrow it with \
+                                 policy_subject, or pass confirm=true.",
+                                if subjects.is_empty() { "the whole pending queue" } else { "this selection" }
+                            );
+                        }
+                        let snapshot = client.approvals().await?;
+                        let targets = crate::select_pending(&snapshot, &subjects);
+                        let breakdown = crate::bulk_breakdown(&targets);
+                        if targets.is_empty() {
+                            return Ok(pretty(json!({
+                                "selected": 0,
+                                "decision": decision,
+                                "subjects": subjects,
+                                "by_policy_subject": breakdown,
+                                "attempted": 0,
+                                "decided": 0,
+                                "failed": 0,
+                                "note": "no pending approval matched the selection",
+                            })));
+                        }
+                        if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                            let ids: Vec<&str> =
+                                targets.iter().map(|t| t.approval_id.as_str()).collect();
+                            return Ok(pretty(json!({
+                                "selected": targets.len(),
+                                "decision": decision,
+                                "subjects": subjects,
+                                "by_policy_subject": breakdown,
+                                "approval_ids": ids,
+                                "attempted": 0,
+                                "decided": 0,
+                                "failed": 0,
+                                "dry_run": true,
+                            })));
+                        }
+                        let result = client
+                            .decide_approvals(crate::bulk_decisions(&targets, &decision))
+                            .await?;
+                        let mut summary = crate::decide_summary(&result);
+                        if let Some(object) = summary.as_object_mut() {
+                            object.insert("selected".to_string(), json!(targets.len()));
+                            object.insert("subjects".to_string(), json!(subjects));
+                            object.insert("by_policy_subject".to_string(), breakdown);
+                            object.insert("dry_run".to_string(), json!(false));
+                        }
+                        return Ok(pretty(summary));
+                    }
                     // A run of approvals (a page of network connections is
                     // twenty-odd) has to go in ONE batch request. Calling this
                     // once per id timed out at 45 s in practice.

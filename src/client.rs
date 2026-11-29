@@ -36,6 +36,19 @@ const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 #[cfg(test)]
 const STRICTEST_CLIENT_TIMEOUT_SECS: u64 = 60;
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Ceiling for `/approvals/batch-decide`.
+///
+/// One request regardless of batch size, but the sentinel decides each entry in
+/// turn: 25 network entries measured 12.8s and 24 hook entries 5.2s, so the
+/// 45s default was not always enough, and a batch past it was discarded
+/// mid-decide.
+///
+/// It still stays under the MCP client's 60s ceiling. Raising it further buys
+/// nothing: the client would report its own timeout while the sentinel kept
+/// deciding, and the caller would never learn how much landed. A batch too
+/// large for this window has to be split by the caller, not given more rope.
+const BATCH_DECIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
 pub const UPLOAD_CHUNK_SIZE: usize = 512 * 1024;
 
 /// Most gateway routes answer `{"ok": true, "result": …}`; a few answer the bare
@@ -339,6 +352,24 @@ mod tests {
         let reused = client.reusable_cached().await.expect("live handle");
         assert!(Arc::ptr_eq(&reused, &live), "the cached handle must be reused");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The batch ceiling was set to 150s once, which put it above the client's
+    // own limit: the caller then sees the client's timeout and never learns how
+    // much of the batch landed.
+    #[test]
+    fn the_batch_decide_timeout_also_fits_under_the_client() {
+        assert!(
+            BATCH_DECIDE_TIMEOUT.as_secs() < STRICTEST_CLIENT_TIMEOUT_SECS,
+            "BATCH_DECIDE_TIMEOUT {}s must stay under the client ceiling {}s",
+            BATCH_DECIDE_TIMEOUT.as_secs(),
+            STRICTEST_CLIENT_TIMEOUT_SECS
+        );
+        // A separate ceiling is only worth having if it is actually larger.
+        assert!(
+            BATCH_DECIDE_TIMEOUT > RPC_TIMEOUT,
+            "batch decide should be allowed longer than an ordinary route"
+        );
     }
 
     #[test]
@@ -1058,13 +1089,29 @@ impl MuseClient {
     /// auto_allow, deny, deny_always. The server rejects camelCase with
     /// "missing field `approval_id`".
     pub async fn decide_approvals(&self, decisions: Value) -> Result<Value> {
-        self.raw_rpc_on(
-            "POST",
-            "/approvals/batch-decide",
-            Some(json!({ "decisions": decisions })),
-            crate::wire::SERVICE_SENTINEL,
-        )
-        .await
+        // A batch is one sentinel round trip no matter how many ids it carries,
+        // and the sentinel serialises each decision behind the others: 51 entries
+        // measured past RPC_TIMEOUT and the whole call was discarded while
+        // part-deciding. Bulk decisions get their own, longer ceiling.
+        let connection = self.connect().await?;
+        let response = connection
+            .request(
+                "POST",
+                "/approvals/batch-decide",
+                Some(json!({ "decisions": decisions })),
+                crate::wire::SERVICE_SENTINEL,
+                BATCH_DECIDE_TIMEOUT,
+            )
+            .await?;
+        let response = response.ensure_ok()?;
+        if !response.is_json() {
+            bail!(
+                "/approvals/batch-decide returned {} bytes of binary data",
+                response.body.len()
+            );
+        }
+        let value = response.json()?;
+        unwrap_envelope(value)
     }
 
     pub async fn ping(&self) -> Result<Value> {
