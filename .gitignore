@@ -20,5 +20,8 @@ analysis/
 rea/
 .agents/
 
+# Local issue notes (resolution records, not shipped)
+.issue/
+
 # Workspace agent instructions
 AGENTS.md
