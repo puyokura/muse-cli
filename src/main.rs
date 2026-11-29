@@ -1627,6 +1627,7 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let action = args.positional_opt(1).unwrap_or_else(|| "list".to_string());
     match action.as_str() {
         "list" => {
+            reject_selection_flags(args, "list")?;
             let snapshot = client.approvals().await?;
             let verbose = args.has("verbose");
             let pending_only = args.has("pending-only");
@@ -1690,6 +1691,7 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             Ok(())
         }
         "show" => {
+            reject_selection_flags(args, "show")?;
             let approval_id = args
                 .positional_opt(2)
                 .ok_or_else(|| anyhow!("muse approvals show needs an approval id"))?;
@@ -1704,6 +1706,8 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             // by policy_subject. Both end in ONE /approvals/batch-decide, since
             // a per-id round trip is what timed out at 45 s.
             let ids: Vec<String> = args.positionals.iter().skip(2).cloned().collect();
+            // `--subject` alone also means the bulk selection: naming a subset
+            // is the same act whether or not `--all` is typed with it.
             let bulk = args.has("all") || !args.flag_all("subject").is_empty();
             if bulk {
                 return bulk_decide(client, args, &ids).await;
@@ -1871,6 +1875,25 @@ mod bulk_tests {
         assert_eq!(summary["failed"], 2);
     }
 
+    // `--all` on a read subcommand used to be accepted and ignored, which reads
+    // as "list everything" when it means nothing.
+    #[test]
+    fn selection_flags_are_refused_on_a_read() {
+        for (argv, expect_error) in [
+            (vec!["approvals", "list"], false),
+            (vec!["approvals", "list", "--all"], true),
+            (vec!["approvals", "list", "--subject", "tool.hooks"], true),
+            (vec!["approvals", "list", "--dry-run"], true),
+            (vec!["approvals", "list", "--pending-only"], false),
+            (vec!["approvals", "list", "--verbose"], false),
+        ] {
+            let raw: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let args = Args::parse(&raw).expect("parse");
+            let refused = reject_selection_flags(&args, "list").is_err();
+            assert_eq!(refused, expect_error, "argv {argv:?}");
+        }
+    }
+
     #[test]
     fn the_decisions_array_carries_one_row_per_target() {
         let targets = select_pending(&json!({"pending": [entry("a", "x"), entry("b", "y")]}), &[]);
@@ -1880,6 +1903,31 @@ mod bulk_tests {
         assert_eq!(rows[0]["approval_id"], "a");
         assert_eq!(rows[0]["decision"], "allow_once");
     }
+}
+
+/// Refuse the bulk-selection flags where they cannot mean anything.
+///
+/// Accepting `--all` on `list` and doing nothing with it is the kind of silent
+/// no-op that makes a flag look implemented when it is not.
+fn reject_selection_flags(args: &Args, action: &str) -> Result<()> {
+    let mut mentioned: Vec<String> = Vec::new();
+    if args.has("all") {
+        mentioned.push("--all".to_string());
+    }
+    if !args.flag_all("subject").is_empty() {
+        mentioned.push("--subject".to_string());
+    }
+    if args.has("dry-run") {
+        mentioned.push("--dry-run".to_string());
+    }
+    if mentioned.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{} {} only for `decide`, not `{action}`; `{action}` is already a read",
+        mentioned.join(" / "),
+        if mentioned.len() == 1 { "applies" } else { "apply" }
+    );
 }
 
 /// Whether this run may send decisions without `--confirm`.
