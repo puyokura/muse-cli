@@ -290,28 +290,6 @@ muse sys raw "df -h" --thread mcp-lab
 
 `--thread` を省くとメインチャットで実行し、その旨を stderr に出す。
 
-### 直接 SSH（任意）
-
-VM への SSH 経路を自分で用意してある場合、`--ssh`（または `MUSE_SSH_HOST`）で
-エージェントを介さず直接実行できる。LLM ターンを消費せず、stdout・stderr・
-終了コードがそのまま返る。
-
-```
-muse exec "id; cat /etc/hostname" --ssh muse
-MUSE_SSH_HOST=muse muse exec "df -h"
-```
-
-```json
-{
-  "transport": "ssh",
-  "note": "executed over a direct SSH connection to the VM; no agent turn was spent"
-}
-```
-
-指定が無ければ従来どおり `agent-shell` のままで、暗黙のフォールバックはしない。
-`ssh` バイナリと `~/.ssh/config` のホスト定義が前提で、接続失敗は 255 ではなく
-明示的なエラー文で返る。
-
 ## ワークスペースのファイル（直接API）
 
 ```

@@ -19,8 +19,7 @@ use std::time::Duration;
 use crate::client::{AttachmentKind, MuseClient};
 
 /// Where the agent-side command ran. Reported verbatim in every result.
-pub const TRANSPORT_AGENT_SHELL: &str = "agent-shell";
-pub const TRANSPORT_SSH: &str = "ssh";
+pub const TRANSPORT: &str = "agent-shell";
 
 /// One syscall the CLI can ask the agent to perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,18 +149,13 @@ pub struct ExecResult {
     pub session_id: String,
     pub thread_name: Option<String>,
     pub reply_text: String,
-    /// Which backend produced this result: "agent-shell" or "ssh".
-    pub transport: &'static str,
 }
 
 impl ExecResult {
     pub fn to_json(&self) -> Value {
         json!({
-            "transport": self.transport,
-            "note": match self.transport {
-                TRANSPORT_SSH => "executed over a direct SSH connection to the VM; no agent turn was spent",
-                _ => "executed by the Muse agent inside its VM (root shell); not a direct file API read",
-            },
+            "transport": TRANSPORT,
+            "note": "executed by the Muse agent inside its VM (root shell); not a direct file API read",
             "command": self.command,
             "session_id": self.session_id,
             "thread": self.thread_name,
@@ -223,101 +217,7 @@ pub async fn exec(
         session_id: outcome.session_id,
         thread_name: thread_name.map(str::to_string),
         reply_text,
-        transport: TRANSPORT_AGENT_SHELL,
     })
-}
-
-/// Run one command over a direct SSH connection to the VM.
-///
-/// Opt-in only: the caller names the host explicitly (`--ssh <host>` or
-/// `MUSE_SSH_HOST`). There is deliberately no fallback from agent-shell to SSH,
-/// because a silent switch would change where a command runs without saying so.
-///
-/// stdout, stderr and the exit code come back exactly as SSH reported them, and
-/// no agent turn is spent. The `session_id` field stays empty: an SSH run has no
-/// Muse conversation behind it, and inventing one would make the two transports
-/// look interchangeable when they are not.
-pub async fn exec_ssh(host: &str, command: &str, timeout: Duration) -> Result<ExecResult> {
-    if host.trim().is_empty() {
-        bail!("--ssh needs a host name, e.g. --ssh muse");
-    }
-    if command.trim().is_empty() {
-        bail!("command must not be empty");
-    }
-    // `ssh <host> -- <command>` runs the command through the remote shell, so
-    // the caller's text is passed as one argument rather than re-split here.
-    let output = tokio::process::Command::new("ssh")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=10")
-        .arg(host.trim())
-        .arg("--")
-        .arg(command)
-        .output();
-
-    let output = match tokio::time::timeout(timeout, output).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) => bail!(
-            "cannot run ssh: {err}. A direct SSH backend needs an `ssh` binary on PATH and a \
-             host you have already configured (for example `Host muse` in ~/.ssh/config)"
-        ),
-        Err(_) => bail!(
-            "the SSH command did not finish within {}s; the remote side may be asleep or the \
-             command is still running",
-            timeout.as_secs()
-        ),
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    // ssh itself exits 255 when it failed, but so can a remote command. Exit
-    // status alone cannot tell them apart, so the stderr is checked for what
-    // ssh says when it never connected. A real tool that exits 255 keeps its
-    // exit code instead of being reported as a connection failure.
-    if output.status.code() == Some(255) && stdout.trim().is_empty() && looks_like_connection_failure(&stderr) {
-        bail!("ssh could not connect to `{host}`: {}", stderr.trim());
-    }
-    let combined = if stderr.trim().is_empty() {
-        stdout
-    } else {
-        format!("{stdout}{stderr}")
-    };
-
-    Ok(ExecResult {
-        command: command.to_string(),
-        output: combined,
-        exit_code: output.status.code(),
-        // There is no fence to parse: the bytes are what the command wrote.
-        fenced: false,
-        session_id: String::new(),
-        // An SSH run has no Muse thread behind it, so there is nothing truthful
-        // to put here.
-        thread_name: None,
-        reply_text: String::new(),
-        transport: TRANSPORT_SSH,
-    })
-}
-
-/// Whether ssh's stderr describes a connection failure rather than a remote
-/// command's own output.
-///
-/// The messages are ssh's, not ours, and they are matched by shape: the
-/// variants differ by platform and locale. A remote command that exits 255
-/// without writing to stdout keeps its own exit code because none of these
-/// phrases appear.
-fn looks_like_connection_failure(stderr: &str) -> bool {
-    let text = stderr.to_ascii_lowercase();
-    const MARKERS: [&str; 7] = [
-        "could not resolve hostname",
-        "connection refused",
-        "connection timed out",
-        "connection closed",
-        "permission denied",
-        "no route to host",
-        "host key verification failed",
-    ];
-    MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 /// Convenience wrapper for `muse sys <verb> <target>`.
