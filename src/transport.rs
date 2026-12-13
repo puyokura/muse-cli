@@ -132,10 +132,178 @@ pub struct HatchConnection {
     last_frame_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
+/// The proxy a WebSocket dial should go through, if the environment asks for one.
+///
+/// reqwest already honours the proxy environment for the HTTP surface, but
+/// tungstenite opens its own TCP socket and knows nothing about proxies. On a
+/// host where the gateway is only reachable through a CONNECT tunnel, that made
+/// REST work while every gateway dial failed — the client looked broken when
+/// only the path was different. Reading the same variables here closes that gap.
+///
+/// `lookup` is injected so the decision can be tested without touching the
+/// process environment, which is shared across parallel tests.
+pub fn proxy_url_for_host(host: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<url::Url> {
+    let names = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ];
+    let raw = names.iter().find_map(|name| {
+        lookup(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })?;
+
+    if let Some(no_proxy) = lookup("NO_PROXY").or_else(|| lookup("no_proxy")) {
+        if bypasses_proxy(host, &no_proxy) {
+            return None;
+        }
+    }
+
+    // `HTTP_PROXY=host:port` is common; url::Url needs a scheme to parse it.
+    let candidate = if raw.contains("://") {
+        raw
+    } else {
+        format!("http://{raw}")
+    };
+    url::Url::parse(&candidate).ok()
+}
+
+/// Whether `host` is excluded by a `NO_PROXY` list.
+///
+/// Entries are comma or space separated. `*` excludes everything, and a bare
+/// entry matches the host or any parent domain (`example.com` covers
+/// `a.example.com`), which is what curl and reqwest do.
+fn bypasses_proxy(host: &str, no_proxy: &str) -> bool {
+    no_proxy
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            if entry == "*" {
+                return true;
+            }
+            let entry = entry.split('/').next().unwrap_or(entry);
+            // A port suffix is not part of the host comparison.
+            let entry = match entry.rsplit_once(':') {
+                Some((head, port)) if port.chars().all(|c| c.is_ascii_digit()) => head,
+                _ => entry,
+            };
+            let entry = entry.trim_start_matches('.');
+            let host = host.trim_start_matches('.');
+            host.eq_ignore_ascii_case(entry)
+                || host
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", entry.to_ascii_lowercase()))
+        })
+}
+
+/// Ask an HTTP proxy for a CONNECT tunnel and return the opened socket.
+async fn open_tunnel(proxy: &url::Url, authority: &str) -> Result<tokio::net::TcpStream> {
+    let host = proxy
+        .host_str()
+        .ok_or_else(|| anyhow!("the proxy URL has no host"))?;
+    let port = proxy.port_or_known_default().unwrap_or(8080);
+    let mut stream = tokio::net::TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("could not reach the proxy at {host}:{port}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !proxy.username().is_empty() {
+        use base64::Engine as _;
+        let password = proxy.password().unwrap_or("");
+        let pair = format!("{}:{password}", proxy.username());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pair);
+        request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    request.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .with_context(|| format!("could not send CONNECT to the proxy at {host}:{port}"))?;
+
+    // Read the response head only: the body never comes for a tunnel.
+    let mut head = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if head.len() > 16 * 1024 {
+            bail!("the proxy answered the CONNECT with an oversized response");
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("the proxy did not answer the CONNECT within 10s");
+        }
+        let mut byte = [0u8; 1];
+        match stream.read_exact(&mut byte).await {
+            Ok(_) => head.push(byte[0]),
+            Err(err) => {
+                return Err(anyhow!("the proxy closed during the CONNECT: {err}"));
+            }
+        }
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let head = String::from_utf8_lossy(&head);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("?");
+    let ok = status.parse::<u16>().map(|code| (200..300).contains(&code)).unwrap_or(false);
+    if !ok {
+        bail!("the proxy refused CONNECT {authority}: HTTP {status}");
+    }
+    Ok(stream)
+}
+
+/// Open the WebSocket, through a proxy when the environment names one.
+///
+/// The tunnel is established first and then handed to tungstenite's TLS
+/// upgrade, so the CONNECT target is the gateway host and the certificate is
+/// still checked against that host, not the proxy.
+async fn dial_websocket(
+    ws_url: &str,
+) -> Result<(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    let parsed = url::Url::parse(ws_url).with_context(|| "the websocket URL did not parse")?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("the websocket URL has no host"))?
+        .to_string();
+    let secure = parsed.scheme() == "wss";
+    let port = parsed.port_or_known_default().unwrap_or(if secure { 443 } else { 80 });
+
+    let Some(proxy) = proxy_url_for_host(&host, |name| std::env::var(name).ok()) else {
+        return tokio_tungstenite::connect_async(ws_url)
+            .await
+            .map_err(|err| anyhow!("{err}"));
+    };
+
+    let authority = format!("{host}:{port}");
+    let tunnel = open_tunnel(&proxy, &authority).await?;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let request = ws_url
+        .into_client_request()
+        .map_err(|err| anyhow!("could not build the websocket request: {err}"))?;
+    // The tunnel is either TLS-wrapped (wss) or passed through (ws); this call
+    // handles both and keeps the return type uniform.
+    tokio_tungstenite::client_async_tls_with_config(request, tunnel, None, None)
+        .await
+        .map_err(|err| anyhow!("{err}"))
+}
+
 impl HatchConnection {
     pub async fn connect(ws_url: &str, locale: &str) -> Result<Self> {
         let locator = redact_url(ws_url);
-        let (stream, _) = tokio_tungstenite::connect_async(ws_url)
+        let (stream, _) = dial_websocket(ws_url)
             .await
             .with_context(|| format!("Hatch WebSocket connect failed for {locator}"))?;
         let (mut sink, mut source) = stream.split();
@@ -1317,5 +1485,143 @@ mod tests {
             .filter(|(field, _)| *field == 3)
             .count();
         assert_eq!(header_count, expected);
+    }
+}
+
+/// The proxy decision and the tunnel handshake are the parts of this that can
+/// be wrong without a gateway to talk to, so they are tested here.
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn lookup_from(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    #[test]
+    fn no_variable_means_no_proxy() {
+        let lookup = lookup_from(&[]);
+        assert!(proxy_url_for_host("vm.meta.ai", lookup).is_none());
+    }
+
+    #[test]
+    fn empty_variable_is_ignored() {
+        let lookup = lookup_from(&[("HTTPS_PROXY", "   ")]);
+        assert!(proxy_url_for_host("vm.meta.ai", lookup).is_none());
+    }
+
+    #[test]
+    fn https_proxy_wins_over_all_proxy() {
+        let lookup = lookup_from(&[
+            ("HTTPS_PROXY", "http://10.0.0.1:3128"),
+            ("ALL_PROXY", "socks5://10.0.0.2:1080"),
+        ]);
+        let proxy = proxy_url_for_host("vm.meta.ai", lookup).expect("proxy");
+        assert_eq!(proxy.host_str(), Some("10.0.0.1"));
+        assert_eq!(proxy.port(), Some(3128));
+    }
+
+    #[test]
+    fn a_host_port_without_a_scheme_still_parses() {
+        let lookup = lookup_from(&[("https_proxy", "10.0.0.1:8888")]);
+        let proxy = proxy_url_for_host("vm.meta.ai", lookup).expect("proxy");
+        assert_eq!(proxy.port(), Some(8888));
+    }
+
+    #[test]
+    fn no_proxy_excludes_the_host_and_its_parents() {
+        let lookup = lookup_from(&[
+            ("HTTPS_PROXY", "http://10.0.0.1:3128"),
+            ("NO_PROXY", "vm.meta.ai, muse.ai"),
+        ]);
+        assert!(proxy_url_for_host("vm.meta.ai", &lookup).is_none());
+        // A parent entry covers a child host.
+        assert!(proxy_url_for_host("api.muse.ai", &lookup).is_none());
+        // An unrelated host still uses the proxy.
+        assert!(proxy_url_for_host("hatch.metaaivm.com", &lookup).is_some());
+    }
+
+    #[test]
+    fn no_proxy_star_excludes_everything() {
+        let lookup = lookup_from(&[("HTTPS_PROXY", "http://10.0.0.1:3128"), ("NO_PROXY", "*")]);
+        assert!(proxy_url_for_host("vm.meta.ai", lookup).is_none());
+    }
+
+    /// Stand up a listener that answers the CONNECT verbatim, then report what
+    /// it saw. Nothing here touches a network: the "proxy" is this process.
+    async fn fake_proxy(
+        status_line: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                socket.read_exact(&mut byte).await.expect("read");
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(format!("HTTP/1.1 {status_line}\r\n\r\n").as_bytes())
+                .await
+                .expect("write");
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_asks_for_the_target_host_and_accepts_200() {
+        let (proxy_url, handle) = fake_proxy("200 Connection Established").await;
+        let proxy = url::Url::parse(&proxy_url).expect("proxy url");
+        let stream = open_tunnel(&proxy, "vm.meta.ai:443").await.expect("tunnel");
+        drop(stream);
+        let seen = handle.await.expect("join");
+        assert!(
+            seen.contains("CONNECT vm.meta.ai:443 HTTP/1.1"),
+            "unexpected CONNECT: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_tunnel_is_an_error_naming_the_status() {
+        let (proxy_url, handle) = fake_proxy("407 Proxy Authentication Required").await;
+        let proxy = url::Url::parse(&proxy_url).expect("proxy url");
+        let err = open_tunnel(&proxy, "vm.meta.ai:443")
+            .await
+            .expect_err("should refuse");
+        let text = err.to_string();
+        assert!(text.contains("407"), "unexpected error: {text}");
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn credentials_in_the_proxy_url_become_a_basic_header() {
+        let (proxy_url, handle) = fake_proxy("200 Connection Established").await;
+        let with_auth = proxy_url.replace("http://", "http://user:secret@");
+        let proxy = url::Url::parse(&with_auth).expect("proxy url");
+        let stream = open_tunnel(&proxy, "vm.meta.ai:443").await.expect("tunnel");
+        drop(stream);
+        let seen = handle.await.expect("join");
+        assert!(
+            seen.contains("Proxy-Authorization: Basic "),
+            "no auth header: {seen}"
+        );
+        // The value is base64 of user:secret; checking it proves the pair was
+        // encoded rather than the wrong field being read.
+        use base64::Engine as _;
+        let expected = base64::engine::general_purpose::STANDARD.encode("user:secret");
+        assert!(seen.contains(&expected), "wrong credential encoding: {seen}");
     }
 }

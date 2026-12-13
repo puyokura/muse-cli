@@ -126,6 +126,20 @@ state from  ok    MUSE_STATE=/home/u/.config/muse-mcp/session.json
 abra トークン（Stefi REST 用）とゲートウェイ資格情報は別物なので、状態ファイルでは
 `abra_token` と `hatch_credential` に分けて保存する。混ぜると REST が 401 になる。
 
+### プロキシ
+
+HTTP と WebSocket の両方が同じプロキシ環境変数に従う。ゲートウェイが
+プロキシ経由でしか届かないホストでも、Noise の接続が直通で失敗しない。
+
+| 変数 | 用途 |
+|---|---|
+| `HTTPS_PROXY` / `https_proxy` | `wss://` の dial を CONNECT トンネル経由にする |
+| `ALL_PROXY` / `all_proxy` | 上記が未設定のときの代替 |
+| `NO_PROXY` / `no_proxy` | 除外するホスト。`*` は全除外、`example.com` は下位ドメインも含む |
+
+認証付きプロキシは `http://user:pass@host:port` の形で指定する。
+証明書はトンネル先のホスト名で検証するため、プロキシ自体の証明書は問わない。
+
 ## クオータ（`muse quota`）
 
 `/hatch/subscription` を読んで、使用率を**分母とリセット時刻つきで**出す。

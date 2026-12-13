@@ -820,7 +820,10 @@ impl MuseClient {
                         *self.connection.lock().await = Some(connection.clone());
                         return Ok(connection);
                     }
-                    Err(err) => failures.push(format!("{err}")),
+                    // `{:#}` keeps the cause chain: a dial that failed because
+                    // a proxy refused the CONNECT is otherwise indistinguishable
+                    // from one where nothing was listening.
+                    Err(err) => failures.push(format!("{err:#}")),
                 }
             }
         }
@@ -878,7 +881,7 @@ impl MuseClient {
                         );
                         return Ok(connection);
                     }
-                    Err(err) => wake_failures.push(format!("{err}")),
+                    Err(err) => wake_failures.push(format!("{err:#}")),
                 }
             }
         }
