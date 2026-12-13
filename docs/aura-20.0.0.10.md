@@ -1,0 +1,51 @@
+# Aura 20.0.0.10.143 — what changed for this client
+
+Artifact: `Muse from Meta_v20.0.0.10.143_apkpure.com.apk` (baseline: `19.0.0.18.147`)
+取得: `apk-dl get com.facebook.aura`（APKPure 経由、2026-12-13）
+
+## Changed
+
+### Manifest
+
+- versionName: `19.0.0.18.147` -> `20.0.0.10.143`
+- versionCode: `1062401822` -> `1062501698`
+- minSdk `29` -> `29`、targetSdk `36` -> `36`（変化なし）
+- permissions: 73 -> 76
+  - added `android.permission.ACCESS_LOCAL_NETWORK`
+  - added `android.permission.CHANGE_WIFI_STATE`
+  - added `android.permission.NEARBY_WIFI_DEVICES`
+- activities: 26 -> 28
+  - added `com.facebook.aura.preloads.partnerlaunch.PartnerLaunchInTaskActivity`
+  - added `com.meta.harbor.internal.sheet.CheckoutSheetActivity`
+  - added `com.meta.subway.pairing.SubwayPairingActivity`
+  - removed `com.facebook.aura.bloks.activity.AuraCDSBloksActivity`
+- services 42 -> 42、receivers 34 -> 34、providers 6 -> 6（いずれも変化なし）
+
+### Path literals
+
+`JarvisPath` / `StefiPath` 配下の経路 literal は 87 -> 86。削除 1 件、追加 0 件。
+
+- removed `fs/thumbnail/`
+
+`fs/thumbnail/` はこのクライアントが使っていない。`src/` に `thumbnail` の参照は無い。
+
+## Unchanged
+
+- クライアントが実際に呼ぶ 21 経路は 20.x にも存在し、消失 0 件
+- ゲートウェイ経路（`chat/stream`、`chat/cancel`、`chat/history`、`fs/*`、`approvals/*`、`model`、`tasks`、`goals`、`api/session/list`）は両版に存在
+- Stefi 経路（`/hatch/vm/wake`、`/hatch/viewer/profile`、`/hatch/viewer/name`、`/hatch/tos_status`、`/hatch/refresh_access_token`、`/hatch/feedback`、`/hatch/help_ticket`、`/hatch/activation_statuses`）は両版に存在
+- `delta.*` ストリーミングイベント 24 種は増減なし
+- ヘッダ定数（`x-request-id`、`Accept-Language`、`Authorization`、`X-API-Version` = `1.0.0`、`Referer`、`Content-Type`）と `/v1/noise` は両版に存在
+- 手書き protobuf のフィールド名（`service`、`payload`、`reset`、`verb`、`framing`、`chunk_index`）は両版に存在
+- wire 定義クラス（`JarvisProtocol` / `StefiProtocol` / `NoiseChunk` / `ServiceFrame` 系）は 59 対 59。差分は Kotlin 合成メソッドの番号（`$6` -> `$7`）だけで、その literal 集合は同一
+
+## Not verified
+
+- ライブ実測は行えていない。作業時点で保存済みセッションが `401 hatchAdmissionInvalidated` を返し、`doctor --live` は `auth fail` / `gateway fail` になった。`batch-decide` 含む読み取り系は通っていない
+- 書き込み系（`chat` 送信、`fs write` / `rm`、`approvals decide`、OTP `login`）は未実行
+
+## Verdict
+
+`wire.rs`、`transport.rs`、`client.rs`、`http.rs` に 20.0.0.10.143 由来の変更は不要。クライアントが依存する経路・ヘッダ・イベント種別・wire 定義はすべて一致し、唯一の削除 `fs/thumbnail/` は未使用。
+
+ライブ確認だけが未了で、これはセッション失効によるもので APK 側の変更とは無関係。
