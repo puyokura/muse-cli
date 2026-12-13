@@ -127,7 +127,10 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
     // Say which variable chose the path. Without this, a state file that
     // "is not the one I set" is indistinguishable from a stale file, and the
     // variables are the whole point of the shared convention.
-    checks.push(check_state_source(client.state_path(), origin.state_from_flag));
+    checks.push(check_state_source(
+        client.state_path(),
+        origin.state_from_flag,
+    ));
     checks.push(check_device_id(client.state_path()));
 
     // Authentication against muse.ai does not use the gateway, so it can pass
@@ -140,20 +143,13 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
     checks.push(match &auth {
         Ok(value) => {
             let signed_in = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let outcome = value
-                .get("outcome")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
+            let outcome = value.get("outcome").and_then(Value::as_str).unwrap_or("-");
             let viewer = value
                 .get("viewer_id")
                 .and_then(Value::as_str)
                 .unwrap_or("-");
             if signed_in {
-                Check::new(
-                    "auth",
-                    Status::Ok,
-                    format!("{outcome}, viewer {viewer}"),
-                )
+                Check::new("auth", Status::Ok, format!("{outcome}, viewer {viewer}"))
             } else {
                 Check::new(
                     "auth",
@@ -211,11 +207,7 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
                     .and_then(Value::as_array)
                     .map(|rows| rows.len())
                     .unwrap_or(0);
-                Check::new(
-                    "model",
-                    Status::Ok,
-                    format!("{name} ({count} available)"),
-                )
+                Check::new("model", Status::Ok, format!("{name} ({count} available)"))
             }
             Err(err) => Check::new("model", Status::Warn, format!("{err}")),
         });
@@ -226,7 +218,11 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
                     .and_then(Value::as_array)
                     .map(|rows| rows.len())
                     .unwrap_or(0);
-                Check::new("sessions", Status::Ok, format!("{count} conversations listed"))
+                Check::new(
+                    "sessions",
+                    Status::Ok,
+                    format!("{count} conversations listed"),
+                )
             }
             Err(err) => Check::new("sessions", Status::Warn, format!("{err}")),
         });
@@ -406,7 +402,8 @@ mod tests {
         // The case a path comparison could not distinguish: --state pointing at
         // exactly the path the environment would have chosen.
         let path = Path::new("/tmp/session.json");
-        let check = check_state_source_with(path, true, env(&[("MUSE_STATE", "/tmp/session.json")]));
+        let check =
+            check_state_source_with(path, true, env(&[("MUSE_STATE", "/tmp/session.json")]));
         assert_eq!(check.name, "state from");
         assert_eq!(check.status, Status::Ok);
         assert!(check.detail.starts_with("--state="), "{}", check.detail);
@@ -419,7 +416,11 @@ mod tests {
             false,
             env(&[("MUSE_MCP_STATE", "/a"), ("MUSE_STATE", "/b")]),
         );
-        assert!(check.detail.starts_with("MUSE_MCP_STATE="), "{}", check.detail);
+        assert!(
+            check.detail.starts_with("MUSE_MCP_STATE="),
+            "{}",
+            check.detail
+        );
 
         let check = check_state_source_with(
             Path::new("/tmp/s.json"),
@@ -433,10 +434,15 @@ mod tests {
     fn no_variable_and_no_flag_is_the_default_location() {
         let check = check_state_source_with(Path::new("/tmp/s.json"), false, env(&[]));
         assert_eq!(
-            check.status, Status::Ok,
+            check.status,
+            Status::Ok,
             "the default location was determined, not skipped"
         );
-        assert!(check.detail.contains("default location"), "{}", check.detail);
+        assert!(
+            check.detail.contains("default location"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]
@@ -483,7 +489,10 @@ mod tests {
             .lines()
             .map(|line| line.find("detail-").expect("marker"))
             .collect();
-        assert_eq!(positions[0], positions[1], "detail columns must align:\n{text}");
+        assert_eq!(
+            positions[0], positions[1],
+            "detail columns must align:\n{text}"
+        );
     }
 
     #[test]

@@ -70,7 +70,9 @@ pub fn parse_status(reply: &str) -> Status {
                         status.numbers.insert(key.to_string(), number);
                     }
                     Err(_) => {
-                        status.text.insert(key.to_string(), value.trim().to_string());
+                        status
+                            .text
+                            .insert(key.to_string(), value.trim().to_string());
                     }
                 }
                 last_key = Some(key.to_string());
@@ -142,7 +144,10 @@ pub fn credits_from_tokens(tokens: i64) -> String {
     let whole = absolute / TOKENS_PER_CREDIT as u64;
     // Two decimals is enough to distinguish a single token (1/25 = 0.04).
     let fraction = ((absolute % TOKENS_PER_CREDIT as u64) * 100) / TOKENS_PER_CREDIT as u64;
-    let formatted = format!("{}.{fraction:02}", crate::quota::format_thousands(whole as i64));
+    let formatted = format!(
+        "{}.{fraction:02}",
+        crate::quota::format_thousands(whole as i64)
+    );
     if negative {
         format!("-{formatted}")
     } else {
@@ -156,7 +161,11 @@ pub fn credits_from_tokens(tokens: i64) -> String {
 /// printing `64%` beside exact counters invites the reader to convert, and the
 /// conversion is not available from anything this client can read.
 pub fn summarize(status: &Status, quota: &Quota) -> String {
-    let model = status.text.get("model").cloned().unwrap_or_else(|| "-".into());
+    let model = status
+        .text
+        .get("model")
+        .cloned()
+        .unwrap_or_else(|| "-".into());
     let mut lines = Vec::new();
     lines.push(format!("model           {model}"));
 
@@ -169,8 +178,12 @@ pub fn summarize(status: &Status, quota: &Quota) -> String {
     ));
     lines.push(format!(
         "  credits       in {}  out {}",
-        total_in.map(credits_from_tokens).unwrap_or_else(|| "-".into()),
-        total_out.map(credits_from_tokens).unwrap_or_else(|| "-".into())
+        total_in
+            .map(credits_from_tokens)
+            .unwrap_or_else(|| "-".into()),
+        total_out
+            .map(credits_from_tokens)
+            .unwrap_or_else(|| "-".into())
     ));
 
     lines.push(format!(
@@ -219,12 +232,16 @@ pub fn summarize(status: &Status, quota: &Quota) -> String {
         "context         used {} / {}  ({}%)",
         used.map(grouped).unwrap_or_else(|| "-".into()),
         window.map(grouped).unwrap_or_else(|| "-".into()),
-        used_pct.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+        used_pct
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into())
     ));
     lines.push(format!(
         "  credits       used {} of {}",
         used.map(credits_from_tokens).unwrap_or_else(|| "-".into()),
-        window.map(credits_from_tokens).unwrap_or_else(|| "-".into())
+        window
+            .map(credits_from_tokens)
+            .unwrap_or_else(|| "-".into())
     ));
 
     let available = status.get("context_available_tokens");
@@ -232,7 +249,9 @@ pub fn summarize(status: &Status, quota: &Quota) -> String {
     lines.push(format!(
         "available       {}  ({}%)",
         available.map(grouped).unwrap_or_else(|| "-".into()),
-        available_pct.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+        available_pct
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into())
     ));
 
     let percent = quota
@@ -353,14 +372,20 @@ context_available_tokens=277855 context_available_percent=79 usage=on cost=unava
     #[test]
     fn parse_keeps_a_model_name_that_contains_a_space() {
         let status = parse_status(REPLY);
-        assert_eq!(status.text.get("model").map(String::as_str), Some("Muse Spark"));
+        assert_eq!(
+            status.text.get("model").map(String::as_str),
+            Some("Muse Spark")
+        );
     }
 
     #[test]
     fn parse_keeps_non_numeric_fields_as_text() {
         let status = parse_status(REPLY);
         assert_eq!(status.text.get("usage").map(String::as_str), Some("on"));
-        assert_eq!(status.text.get("cost").map(String::as_str), Some("unavailable"));
+        assert_eq!(
+            status.text.get("cost").map(String::as_str),
+            Some("unavailable")
+        );
     }
 
     #[test]
@@ -399,14 +424,17 @@ context_available_tokens=277855 context_available_percent=79 usage=on cost=unava
 
     #[test]
     fn summary_prints_dashes_when_the_command_said_nothing() {
-        let text = summarize(&parse_status(""), &Quota {
-            percent_used: None,
-            quota_status: None,
-            resets_at: None,
-            tier: None,
-            topup_balance: None,
-            topup_total: None,
-        });
+        let text = summarize(
+            &parse_status(""),
+            &Quota {
+                percent_used: None,
+                quota_status: None,
+                resets_at: None,
+                tier: None,
+                topup_balance: None,
+                topup_total: None,
+            },
+        );
         assert_eq!(text.lines().count(), 13, "every line stays present: {text}");
         assert!(text.contains("lifetime        in -  out -"), "{text}");
         assert!(text.contains("topup           -"), "{text}");

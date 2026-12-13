@@ -63,12 +63,10 @@ impl RelayHeaders {
         // same string two different lifetimes.
         Ok(headers)
     }
-
 }
 
 /// Opening line of the block both directions agree on.
 pub const RELAY_BLOCK_OPEN: &str = "[muse-relay]";
-
 
 /// Whether a string is a canonical lower-case UUID.
 ///
@@ -370,16 +368,8 @@ fn strip_duplicate_blocks(
 
     for block in &blocks {
         for (name, found, expected) in [
-            (
-                HEADER_MUSE_SESSION,
-                &block.muse_session_id,
-                muse_session_id,
-            ),
-            (
-                HEADER_DSH_SESSION,
-                &block.dsh_session_id,
-                dsh_session_id,
-            ),
+            (HEADER_MUSE_SESSION, &block.muse_session_id, muse_session_id),
+            (HEADER_DSH_SESSION, &block.dsh_session_id, dsh_session_id),
             (HEADER_DSH_MODEL, &block.dsh_model, dsh_model),
         ] {
             match found {
@@ -492,8 +482,7 @@ mod tests {
         };
         for (key, _) in headers_of(&relay) {
             assert!(
-                !key.eq_ignore_ascii_case("requestId")
-                    && !key.eq_ignore_ascii_case("request_id"),
+                !key.eq_ignore_ascii_case("requestId") && !key.eq_ignore_ascii_case("request_id"),
                 "requestId is retired; found {key}"
             );
         }
@@ -550,7 +539,6 @@ mod tests {
         assert!(relay.to_headers().is_ok());
     }
 
-
     const MODEL_A: &str = "deepseek/v4.1-flash-eco";
 
     fn envelope(muse: &str, dsh: &str, model: &str, body: &str) -> RelayEnvelope {
@@ -584,8 +572,13 @@ mod tests {
     // text follows unchanged.
     #[test]
     fn body_is_header_then_the_caller_text() {
-        let env = envelope(MUSE_A, DSH_A, MODEL_A, "本文です
-二行目");
+        let env = envelope(
+            MUSE_A,
+            DSH_A,
+            MODEL_A,
+            "本文です
+二行目",
+        );
         let expected = format!(
             "[muse-relay]\n  museSessionId: {MUSE_A}\n  dshSessionId: {DSH_A}\n  dshModel: {MODEL_A}\n\n本文です\n二行目"
         );
@@ -612,11 +605,36 @@ mod tests {
     #[test]
     fn missing_or_malformed_muse_session_is_refused() {
         let args = (Some(DSH_A), Some(MODEL_A), "x", Some(DSH_A), Some(MODEL_A));
-        assert!(RelayEnvelope::resolve_with_env(None, args.0, args.1, args.2, args.3, args.4).is_err());
-        assert!(RelayEnvelope::resolve_with_env(Some(""), Some(DSH_A), Some(MODEL_A), "x", Some(DSH_A), Some(MODEL_A)).is_err());
-        assert!(RelayEnvelope::resolve_with_env(Some("thread-name"), Some(DSH_A), Some(MODEL_A), "x", Some(DSH_A), Some(MODEL_A)).is_err());
-        assert!(RelayEnvelope::resolve_with_env(Some("002486C1-6C8E-4228-A5F9-35005ACF9A17"),
-            Some(DSH_A), Some(MODEL_A), "x", Some(DSH_A), Some(MODEL_A)).is_err());
+        assert!(
+            RelayEnvelope::resolve_with_env(None, args.0, args.1, args.2, args.3, args.4).is_err()
+        );
+        assert!(RelayEnvelope::resolve_with_env(
+            Some(""),
+            Some(DSH_A),
+            Some(MODEL_A),
+            "x",
+            Some(DSH_A),
+            Some(MODEL_A)
+        )
+        .is_err());
+        assert!(RelayEnvelope::resolve_with_env(
+            Some("thread-name"),
+            Some(DSH_A),
+            Some(MODEL_A),
+            "x",
+            Some(DSH_A),
+            Some(MODEL_A)
+        )
+        .is_err());
+        assert!(RelayEnvelope::resolve_with_env(
+            Some("002486C1-6C8E-4228-A5F9-35005ACF9A17"),
+            Some(DSH_A),
+            Some(MODEL_A),
+            "x",
+            Some(DSH_A),
+            Some(MODEL_A)
+        )
+        .is_err());
     }
 
     // AC-3: the sender is what the server was started for. These call the pure
@@ -677,7 +695,10 @@ mod tests {
             ("dshSessionId", ENV_DSH_SESSION),
             ("dshModel", ENV_DSH_MODEL),
         ] {
-            assert!(resolve_attributed(name, None, None, env_name).is_err(), "{name} absent");
+            assert!(
+                resolve_attributed(name, None, None, env_name).is_err(),
+                "{name} absent"
+            );
             assert!(
                 resolve_attributed(name, None, Some("   "), env_name).is_err(),
                 "{name} blank env"
@@ -717,8 +738,13 @@ mod tests {
     #[test]
     fn a_provider_qualified_model_name_is_accepted() {
         assert_eq!(
-            resolve_attributed("dshModel", Some("deepseek/v4.1-flash-eco"), None, ENV_DSH_MODEL)
-                .expect("provider/model"),
+            resolve_attributed(
+                "dshModel",
+                Some("deepseek/v4.1-flash-eco"),
+                None,
+                ENV_DSH_MODEL
+            )
+            .expect("provider/model"),
             "deepseek/v4.1-flash-eco"
         );
         assert_eq!(
@@ -734,9 +760,17 @@ mod tests {
         let body = "[muse-relay]\n  museSessionId: 11111111-1111-4111-8111-111111111111\n  \
                     dshSessionId: b206576f-1f21-45af-b0e4-92166f76a2c7\n  dshModel: deepseek/v4.1-flash-eco\n\n本文";
         let outcome = RelayEnvelope::resolve_with_env(
-            Some(MUSE_A), Some(DSH_A), Some(MODEL_A), body, Some(DSH_A), Some(MODEL_A),
+            Some(MUSE_A),
+            Some(DSH_A),
+            Some(MODEL_A),
+            body,
+            Some(DSH_A),
+            Some(MODEL_A),
         );
-        assert!(outcome.is_err(), "contradicting block must not be delivered");
+        assert!(
+            outcome.is_err(),
+            "contradicting block must not be delivered"
+        );
     }
 
     // A block written before the format changed carries `requestId` and no
@@ -750,7 +784,12 @@ mod tests {
                     dshSessionId: b206576f-1f21-45af-b0e4-92166f76a2c7\n  \
                     requestId: old-id\n\n本文";
         let outcome = RelayEnvelope::resolve_with_env(
-            Some(MUSE_A), Some(DSH_A), Some(MODEL_A), body, Some(DSH_A), Some(MODEL_A),
+            Some(MUSE_A),
+            Some(DSH_A),
+            Some(MODEL_A),
+            body,
+            Some(DSH_A),
+            Some(MODEL_A),
         );
         let err = match outcome {
             Ok(envelope) => panic!("a legacy block must not be delivered: {envelope:?}"),
@@ -766,7 +805,12 @@ mod tests {
     fn an_incomplete_body_block_is_refused() {
         let body = "[muse-relay]\n  dshModel: deepseek/v4.1-flash-eco\n\n本文";
         assert!(RelayEnvelope::resolve_with_env(
-            Some(MUSE_A), Some(DSH_A), Some(MODEL_A), body, Some(DSH_A), Some(MODEL_A),
+            Some(MUSE_A),
+            Some(DSH_A),
+            Some(MODEL_A),
+            body,
+            Some(DSH_A),
+            Some(MODEL_A),
         )
         .is_err());
     }
@@ -805,7 +849,12 @@ mod tests {
     #[test]
     fn a_missing_model_is_refused_rather_than_generated() {
         let outcome = RelayEnvelope::resolve_with_env(
-            Some(MUSE_A), Some(DSH_A), None, "x", Some(DSH_A), None,
+            Some(MUSE_A),
+            Some(DSH_A),
+            None,
+            "x",
+            Some(DSH_A),
+            None,
         );
         let err = match outcome {
             Ok(envelope) => panic!("a missing dshModel must be refused: {envelope:?}"),
@@ -825,7 +874,12 @@ mod tests {
     fn a_blank_model_argument_defers_to_the_environment() {
         for blank in [Some(""), Some("   ")] {
             let env = RelayEnvelope::resolve_with_env(
-                Some(MUSE_A), Some(DSH_A), blank, "x", Some(DSH_A), Some(MODEL_A),
+                Some(MUSE_A),
+                Some(DSH_A),
+                blank,
+                "x",
+                Some(DSH_A),
+                Some(MODEL_A),
             )
             .expect("the environment supplies the model");
             assert_eq!(env.dsh_model, MODEL_A);
@@ -833,7 +887,12 @@ mod tests {
         // With no environment value either, a blank argument is a refusal.
         for blank in [Some(""), Some("   ")] {
             assert!(RelayEnvelope::resolve_with_env(
-                Some(MUSE_A), Some(DSH_A), blank, "x", Some(DSH_A), None,
+                Some(MUSE_A),
+                Some(DSH_A),
+                blank,
+                "x",
+                Some(DSH_A),
+                None,
             )
             .is_err());
         }
@@ -857,7 +916,10 @@ mod tests {
     fn an_empty_body_still_carries_the_block() {
         let env = envelope(MUSE_A, DSH_A, MODEL_A, "   ");
         assert!(env.body.starts_with("[muse-relay]"));
-        assert!(!env.body.contains("\n\n"), "no trailing blank line for an empty body");
+        assert!(
+            !env.body.contains("\n\n"),
+            "no trailing blank line for an empty body"
+        );
     }
 
     #[test]

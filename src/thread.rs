@@ -24,8 +24,7 @@ use std::collections::BTreeMap;
 /// Namespace UUID used to derive thread ids from human names. Fixed forever so
 /// `--thread lab` keeps pointing at the same sub-chat across runs.
 const THREAD_NAMESPACE: [u8; 16] = [
-    0x6d, 0x75, 0x73, 0x65, 0x2d, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64, 0x2d, 0x6e, 0x73, 0x00,
-    0x01,
+    0x6d, 0x75, 0x73, 0x65, 0x2d, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64, 0x2d, 0x6e, 0x73, 0x00, 0x01,
 ];
 
 /// Derive the session id for a named thread.
@@ -198,12 +197,19 @@ pub async fn ensure(
         return Ok(existing);
     }
     let id = thread_id(name);
-    let prompt = opening_prompt
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("このスレッドは「{name}」専用です。以降はこのスレッドで作業します。"));
+    let prompt = opening_prompt.map(str::to_string).unwrap_or_else(|| {
+        format!("このスレッドは「{name}」専用です。以降はこのスレッドで作業します。")
+    });
 
     let outcome = client
-        .ask_and_wait(&prompt, Some(&id), &[], AttachmentKind::File, timeout, std::time::Duration::from_secs(2))
+        .ask_and_wait(
+            &prompt,
+            Some(&id),
+            &[],
+            AttachmentKind::File,
+            timeout,
+            std::time::Duration::from_secs(2),
+        )
         .await?;
 
     // The server derives a title from the prompt; replace it with the caller's
@@ -292,7 +298,6 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-
 /// Convenience wrapper used by the CLI to normalise `--thread` input.
 pub fn normalise(name: Option<&str>) -> Result<Option<String>> {
     match name {
@@ -338,7 +343,10 @@ mod tests {
         assert_eq!(id.len(), 36);
         let groups: Vec<&str> = id.split('-').collect();
         assert_eq!(groups.len(), 5);
-        assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert_eq!(
+            groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
         // Version 8 marker and RFC 4122 variant.
         assert_eq!(&id[14..15], "8");
         assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));

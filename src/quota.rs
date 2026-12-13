@@ -192,7 +192,10 @@ mod tests {
     fn summary_includes_reset_and_topup() {
         let text = summarize(&payload(64));
         assert!(text.contains("2026-"), "reset time is missing: {text}");
-        assert!(text.contains("80,000,000"), "topup balance is not grouped: {text}");
+        assert!(
+            text.contains("80,000,000"),
+            "topup balance is not grouped: {text}"
+        );
         assert!(text.contains("0% used (2B tokens left)"), "{text}");
     }
 
@@ -201,8 +204,19 @@ mod tests {
         let text = summarize(&json!({}));
         // Six lines are unconditional; overspend is added only when the payload
         // carries it, so an empty payload must still print the other six.
-        assert_eq!(text.lines().count(), 6, "every base line must stay present: {text}");
-        for prefix in ["tier", "subscription", "usage", "resets_at", "topup", "catalog"] {
+        assert_eq!(
+            text.lines().count(),
+            6,
+            "every base line must stay present: {text}"
+        );
+        for prefix in [
+            "tier",
+            "subscription",
+            "usage",
+            "resets_at",
+            "topup",
+            "catalog",
+        ] {
             assert!(
                 text.lines().any(|line| line.starts_with(prefix)),
                 "{prefix} line is missing: {text}"

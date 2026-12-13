@@ -549,14 +549,14 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             match action {
                 "list" => {
                     let snapshot = client.approvals().await?;
-                    let limit = args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(20) as usize;
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                     // Compact is the default: a list answer exists to be read,
                     // and the full objects measured 156 KB for ten entries,
                     // dominated by trace/checkpoint fields that decide nothing.
-                    let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false);
+                    let verbose = args
+                        .get("verbose")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let pending_only = args
                         .get("pending_only")
                         .and_then(Value::as_bool)
@@ -645,13 +645,20 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         // needs confirm even for a passive decision, a named subject
                         // does not.
                         if crate::bulk_needs_confirm(&decision, &subjects)
-                            && !args.get("confirm").and_then(Value::as_bool).unwrap_or(false)
+                            && !args
+                                .get("confirm")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
                         {
                             bail!(
                                 "{decision} on {} needs confirm=true: sweeping the whole queue \
                                  grants every waiting request at once. Narrow it with \
                                  policy_subject, or pass confirm=true.",
-                                if subjects.is_empty() { "the whole pending queue" } else { "this selection" }
+                                if subjects.is_empty() {
+                                    "the whole pending queue"
+                                } else {
+                                    "this selection"
+                                }
                             );
                         }
                         let snapshot = client.approvals().await?;
@@ -669,7 +676,11 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                                 "note": "no pending approval matched the selection",
                             })));
                         }
-                        if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                        if args
+                            .get("dry_run")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
                             let ids: Vec<&str> =
                                 targets.iter().map(|t| t.approval_id.as_str()).collect();
                             return Ok(pretty(json!({
@@ -714,9 +725,9 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                                 ids.push(id.to_string());
                             }
                         }
-                        Some(other) => bail!(
-                            "approval_ids must be an array of strings, not {other}"
-                        ),
+                        Some(other) => {
+                            bail!("approval_ids must be an array of strings, not {other}")
+                        }
                     }
                     if let Some(single) = args.get("approval_id").and_then(Value::as_str) {
                         ids.push(single.to_string());
@@ -742,7 +753,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         );
                     }
                     if !crate::is_passive_decision(&decision)
-                        && !args.get("confirm").and_then(Value::as_bool).unwrap_or(false)
+                        && !args
+                            .get("confirm")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
                     {
                         bail!(
                             "{decision} grants access beyond this one call; pass confirm=true. \
@@ -764,10 +778,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
         "muse_sessions" => Ok(pretty(client.sessions().await?)),
         "muse_history" => {
             let session_id = args.get("session_id").and_then(Value::as_str);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(40) as u32;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as u32;
             Ok(pretty(client.history(session_id, limit).await?))
         }
         "muse_relay" => {
@@ -846,7 +857,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
         "muse_ask" => {
             let prompt = required_str(&args, "prompt")?;
             let session_id = args.get("session_id").and_then(Value::as_str);
-            let wait = args.get("wait_for_reply").and_then(Value::as_bool).unwrap_or(true);
+            let wait = args
+                .get("wait_for_reply")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let timeout = args
                 .get("reply_timeout_sec")
                 .and_then(Value::as_u64)
@@ -922,7 +936,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         .and_then(Value::as_u64)
                         .unwrap_or(262_144) as usize;
                     let (bytes, text) = client.fs_read_window(&path, offset, max_bytes).await?;
-                    let encoding = args.get("encoding").and_then(Value::as_str).unwrap_or("utf8");
+                    let encoding = args
+                        .get("encoding")
+                        .and_then(Value::as_str)
+                        .unwrap_or("utf8");
                     let rendered = if encoding == "base64" || text.is_none() {
                         crate::client::base64_encode(&bytes)
                     } else {
@@ -972,16 +989,17 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
         "muse_fs_write" => {
             let path = required_str(&args, "path")?;
             let text = required_str(&args, "text")?;
-            let append = args
-                .get("append")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            Ok(pretty(client.fs_write(&path, text.as_bytes(), append).await?))
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            Ok(pretty(
+                client.fs_write(&path, text.as_bytes(), append).await?,
+            ))
         }
         "muse_fs_upload" => {
             let local = required_str(&args, "local_path")?;
             let remote = required_str(&args, "remote_path")?;
-            Ok(pretty(client.fs_upload(&PathBuf::from(local), &remote).await?))
+            Ok(pretty(
+                client.fs_upload(&PathBuf::from(local), &remote).await?,
+            ))
         }
         "muse_fs_delete" => {
             let path = required_str(&args, "path")?;
@@ -1045,7 +1063,9 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let local = required_str(&args, "local_path")?;
             let remote = required_str(&args, "remote_path")?;
             Ok(pretty(
-                client.fs_upload(&std::path::PathBuf::from(local), &remote).await?,
+                client
+                    .fs_upload(&std::path::PathBuf::from(local), &remote)
+                    .await?,
             ))
         }
         "muse_raw" => {
@@ -1102,7 +1122,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let method = required_str(&args, "method")?;
             let path = required_str(&args, "path")?;
             let params = args.get("params").cloned().filter(|value| !value.is_null());
-            let confirmed = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+            let confirmed = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if is_destructive(&method, &path) && !confirmed {
                 bail!(
                     "{} {} can destroy data. Re-run with \"confirm\": true once you are sure \
@@ -1195,10 +1218,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             })))
         }
         "muse_goals" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("list");
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
             match action {
                 "list" => {
                     let mut path = "/api/goals".to_string();
@@ -1226,12 +1246,21 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         "description": required_str(&args, "description")?,
                         "emoji": args.get("emoji").and_then(Value::as_str).unwrap_or("🎯"),
                     });
-                    Ok(pretty(client.raw_rpc("POST", "/api/goals", Some(body)).await?))
+                    Ok(pretty(
+                        client.raw_rpc("POST", "/api/goals", Some(body)).await?,
+                    ))
                 }
                 "update" => {
                     let id = required_str(&args, "goal_id")?;
                     let mut body = serde_json::Map::new();
-                    for key in ["title", "summary", "description", "status", "emoji", "momentum"] {
+                    for key in [
+                        "title",
+                        "summary",
+                        "description",
+                        "status",
+                        "emoji",
+                        "momentum",
+                    ] {
                         if let Some(value) = args.get(key) {
                             body.insert(key.to_string(), value.clone());
                         }
@@ -1241,16 +1270,22 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     }
                     Ok(pretty(
                         client
-                            .raw_rpc("PATCH", &format!("/api/goals/{id}"), Some(Value::Object(body)))
+                            .raw_rpc(
+                                "PATCH",
+                                &format!("/api/goals/{id}"),
+                                Some(Value::Object(body)),
+                            )
                             .await?,
                     ))
                 }
                 "delete" => {
                     let id = required_str(&args, "goal_id")?;
-                    if !args.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
-                        bail!(
-                            "deleting {id} is irreversible; re-run with \"confirm\": true"
-                        );
+                    if !args
+                        .get("confirm")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        bail!("deleting {id} is irreversible; re-run with \"confirm\": true");
                     }
                     Ok(pretty(
                         client
@@ -1258,14 +1293,19 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             .await?,
                     ))
                 }
-                other => bail!("unknown goal action {other}; expected list/get/create/update/delete"),
+                other => {
+                    bail!("unknown goal action {other}; expected list/get/create/update/delete")
+                }
             }
         }
         "muse_web_api" => {
             let method = required_str(&args, "method")?;
             let path = required_str(&args, "path")?;
             let body = args.get("body").cloned().filter(|value| !value.is_null());
-            let csrf = args.get("use_csrf").and_then(Value::as_bool).unwrap_or(false);
+            let csrf = args
+                .get("use_csrf")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut http = client.http_mut().await;
             Ok(pretty(http.web_api(&method, &path, body, csrf).await?))
         }
@@ -1295,16 +1335,18 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             if action == "rename" && body.get("title").is_none() {
                 bail!("rename requires a title");
             }
-            if action == "delete" && !args.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
+            if action == "delete"
+                && !args
+                    .get("confirm")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
                 bail!("deleting a session is irreversible; re-run with \"confirm\": true");
             }
             Ok(pretty(client.raw_rpc("POST", path, Some(body)).await?))
         }
         "muse_settings" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("read");
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("read");
             match action {
                 "read" => {
                     let mut out = serde_json::Map::new();
@@ -1359,7 +1401,9 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             .await?,
                     ))
                 }
-                other => bail!("unknown settings action {other}; expected read/set_tab_order/set_voice"),
+                other => {
+                    bail!("unknown settings action {other}; expected read/set_tab_order/set_voice")
+                }
             }
         }
         "muse_threads" => {
@@ -1368,10 +1412,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             Ok(pretty(crate::thread::summarise(&rows)))
         }
         "muse_thread" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("new");
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("new");
             let name = required_str(&args, "name")?;
             crate::thread::validate_name(&name)?;
             match action {
@@ -1506,8 +1547,7 @@ fn redact(value: Value) -> Value {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
                 let lowered = key.to_ascii_lowercase();
-                if SECRET_MARKERS.iter().any(|marker| lowered.contains(marker))
-                    && value.is_string()
+                if SECRET_MARKERS.iter().any(|marker| lowered.contains(marker)) && value.is_string()
                 {
                     let rendered = value.as_str().unwrap_or_default();
                     out.insert(

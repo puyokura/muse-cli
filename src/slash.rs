@@ -126,11 +126,7 @@ pub fn build(name: &str, args: &[String]) -> anyhow::Result<String> {
     if let Some(command) = COMMANDS.iter().find(|c| c.name == format!("/{body}")) {
         if let Some(argument) = command.argument {
             if args.is_empty() {
-                anyhow::bail!(
-                    "`{}` needs an argument: {}",
-                    command.name,
-                    argument
-                );
+                anyhow::bail!("`{}` needs an argument: {}", command.name, argument);
             }
         }
     }
@@ -160,7 +156,11 @@ mod tests {
     #[test]
     fn names_start_with_a_slash() {
         for command in COMMANDS {
-            assert!(command.name.starts_with('/'), "{} lacks a slash", command.name);
+            assert!(
+                command.name.starts_with('/'),
+                "{} lacks a slash",
+                command.name
+            );
         }
     }
 

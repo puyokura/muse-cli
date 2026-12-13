@@ -80,7 +80,11 @@ async fn run() -> Result<()> {
         index += 1;
     }
 
-    if filtered.is_empty() || filtered[0] == "help" || filtered[0] == "--help" || filtered[0] == "-h" {
+    if filtered.is_empty()
+        || filtered[0] == "help"
+        || filtered[0] == "--help"
+        || filtered[0] == "-h"
+    {
         print_help();
         return Ok(());
     }
@@ -148,12 +152,24 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         "slash" => &["list", "json", "timeout"],
         "usage" => &["json", "timeout"],
         "relay" => &[
-            "muse-session", "dsh-session", "dsh-model", "image", "file", "timeout", "poll",
+            "muse-session",
+            "dsh-session",
+            "dsh-model",
+            "image",
+            "file",
+            "timeout",
+            "poll",
         ],
         "history" => &["limit", "follow", "interval", "until-idle", "count", "json"],
         "cancel" => &[],
         "fs" => &[
-            "recursive", "confirm", "offset", "len", "base64", "ext", "preset",
+            "recursive",
+            "confirm",
+            "offset",
+            "len",
+            "base64",
+            "ext",
+            "preset",
         ],
         "goals" => &["json", "title", "summary", "description", "emoji"],
         "settings" => &["json"],
@@ -411,7 +427,10 @@ async fn cmd_logout(client: &Arc<MuseClient>) -> Result<()> {
     client.disconnect().await;
     let mut http = client.http_mut().await;
     let result = http.logout().await?;
-    println!("{}", tools::render_public(&json!({ "signed_out": true, "result": result })));
+    println!(
+        "{}",
+        tools::render_public(&json!({ "signed_out": true, "result": result }))
+    );
     Ok(())
 }
 
@@ -477,9 +496,14 @@ async fn cmd_threads(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 
     // Compact table for humans; the JSON form above stays lossless.
     let render_rows = |label: &str, entries: &Value| {
-        let Some(items) = entries.as_array() else { return };
+        let Some(items) = entries.as_array() else {
+            return;
+        };
         for entry in items {
-            let id = entry.get("session_id").and_then(Value::as_str).unwrap_or("-");
+            let id = entry
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
             let title = entry.get("title").and_then(Value::as_str).unwrap_or("");
             let derived = entry
                 .get("derived_name")
@@ -487,10 +511,18 @@ async fn cmd_threads(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                 .unwrap_or("");
             let flags = {
                 let mut parts: Vec<&str> = Vec::new();
-                if entry.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+                if entry
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     parts.push("archived");
                 }
-                if entry.get("pinned").and_then(Value::as_bool).unwrap_or(false) {
+                if entry
+                    .get("pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     parts.push("pinned");
                 }
                 parts.join(",")
@@ -526,13 +558,8 @@ async fn cmd_thread(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     match action.as_str() {
         "new" | "create" => {
             let opening = args.rest_joined(3);
-            let summary = thread::ensure(
-                client,
-                &name,
-                opening.as_deref(),
-                reply_timeout(args)?,
-            )
-            .await?;
+            let summary =
+                thread::ensure(client, &name, opening.as_deref(), reply_timeout(args)?).await?;
             println!(
                 "{}",
                 cli::render(&json!({
@@ -588,7 +615,10 @@ async fn cmd_thread(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                      expected new|rename|pin|unpin|archive|unarchive|delete"
                 ),
             };
-            println!("{}", cli::render(&client.raw_rpc("POST", path, Some(body)).await?));
+            println!(
+                "{}",
+                cli::render(&client.raw_rpc("POST", path, Some(body)).await?)
+            );
             Ok(())
         }
     }
@@ -781,11 +811,7 @@ async fn cmd_wake(client: &Arc<MuseClient>) -> Result<()> {
 }
 
 /// Run the health checks and summarise each layer.
-async fn cmd_doctor(
-    client: &Arc<MuseClient>,
-    args: &Args,
-    state_from_flag: bool,
-) -> Result<()> {
+async fn cmd_doctor(client: &Arc<MuseClient>, args: &Args, state_from_flag: bool) -> Result<()> {
     let live = args.has("live");
     let report = doctor::diagnose(client, live, doctor::Origin { state_from_flag }).await?;
     if args.has("json") {
@@ -800,7 +826,6 @@ async fn cmd_doctor(
     }
     Ok(())
 }
-
 
 async fn cmd_chat(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let prompt = args
@@ -872,8 +897,7 @@ async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     // A named thread and an explicit destination must agree, or the block would
     // point at one conversation while the prompt lands in another.
     let (thread_session, name) = resolve_thread(client, args).await?;
-    if let (Some(header_session), Some(thread_session)) =
-        (&relay.muse_session_id, &thread_session)
+    if let (Some(header_session), Some(thread_session)) = (&relay.muse_session_id, &thread_session)
     {
         if header_session != thread_session {
             bail!(
@@ -884,7 +908,10 @@ async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 
     let (attachments, kind) = chat_attachments(args)?;
     let envelope = relay::RelayEnvelope::resolve(
-        relay.muse_session_id.as_deref().or(thread_session.as_deref()),
+        relay
+            .muse_session_id
+            .as_deref()
+            .or(thread_session.as_deref()),
         relay.dsh_session_id.as_deref(),
         relay.dsh_model.as_deref(),
         &prompt,
@@ -1006,9 +1033,7 @@ async fn follow_history(
     eprintln!(
         "following {}{} from seq {} (interval {}s)",
         name.unwrap_or("primary"),
-        session_id
-            .map(|id| format!(" ({id})"))
-            .unwrap_or_default(),
+        session_id.map(|id| format!(" ({id})")).unwrap_or_default(),
         cursor,
         interval.as_secs()
     );
@@ -1090,7 +1115,10 @@ async fn cmd_fs(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             println!("{}", cli::render(&client.fs_list(&path).await?));
         }
         "stat" => {
-            println!("{}", cli::render(&client.fs_stat(&args.positional(2, "path")?).await?));
+            println!(
+                "{}",
+                cli::render(&client.fs_stat(&args.positional(2, "path")?).await?)
+            );
         }
         "cat" | "read" => {
             let path = args.positional(2, "path")?;
@@ -1213,13 +1241,20 @@ async fn cmd_goals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             if args.has("all") {
                 path.push_str("?include_archived=true");
             }
-            println!("{}", cli::render(&client.raw_rpc("GET", &path, None).await?));
+            println!(
+                "{}",
+                cli::render(&client.raw_rpc("GET", &path, None).await?)
+            );
         }
         "get" => {
             let id = args.positional(2, "goal_id")?;
             println!(
                 "{}",
-                cli::render(&client.raw_rpc("GET", &format!("/api/goals/{id}"), None).await?)
+                cli::render(
+                    &client
+                        .raw_rpc("GET", &format!("/api/goals/{id}"), None)
+                        .await?
+                )
             );
         }
         "create" => {
@@ -1237,7 +1272,14 @@ async fn cmd_goals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         "update" => {
             let id = args.positional(2, "goal_id")?;
             let mut body = serde_json::Map::new();
-            for key in ["title", "summary", "description", "status", "emoji", "momentum"] {
+            for key in [
+                "title",
+                "summary",
+                "description",
+                "status",
+                "emoji",
+                "momentum",
+            ] {
                 if let Some(value) = args.flag(key) {
                     body.insert(key.to_string(), json!(value));
                 }
@@ -1249,7 +1291,11 @@ async fn cmd_goals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                 "{}",
                 cli::render(
                     &client
-                        .raw_rpc("PATCH", &format!("/api/goals/{id}"), Some(Value::Object(body)))
+                        .raw_rpc(
+                            "PATCH",
+                            &format!("/api/goals/{id}"),
+                            Some(Value::Object(body))
+                        )
                         .await?
                 )
             );
@@ -1261,7 +1307,11 @@ async fn cmd_goals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             let id = args.positional(2, "goal_id")?;
             println!(
                 "{}",
-                cli::render(&client.raw_rpc("DELETE", &format!("/api/goals/{id}"), None).await?)
+                cli::render(
+                    &client
+                        .raw_rpc("DELETE", &format!("/api/goals/{id}"), None)
+                        .await?
+                )
             );
         }
         other => bail!("unknown goals action `{other}`; expected list|get|create|update|delete"),
@@ -1382,8 +1432,8 @@ fn json_argument(args: &Args) -> Result<Option<Value>> {
         )?));
     }
     if let Some(path) = args.flag("json-file") {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|err| anyhow!("cannot read {path}: {err}"))?;
+        let raw =
+            std::fs::read_to_string(path).map_err(|err| anyhow!("cannot read {path}: {err}"))?;
         return Ok(Some(
             serde_json::from_str(&raw).context("file does not contain valid JSON")?,
         ));
@@ -1414,10 +1464,8 @@ async fn cmd_rpc(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let method = args.positional(1, "METHOD")?;
     let path = args.positional(2, "path")?;
     let params = json_argument(args)?;
-    let destructive = matches!(
-        method.to_ascii_uppercase().as_str(),
-        "DELETE" | "PUT"
-    ) || path.contains("/delete")
+    let destructive = matches!(method.to_ascii_uppercase().as_str(), "DELETE" | "PUT")
+        || path.contains("/delete")
         || path.contains("/remove");
     if destructive && !args.has("confirm") {
         bail!("{method} {path} can destroy data; add --confirm");
@@ -1449,8 +1497,7 @@ async fn cmd_raw(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(&out, &bytes)
-        .map_err(|err| anyhow!("cannot write {}: {err}", out.display()))?;
+    std::fs::write(&out, &bytes).map_err(|err| anyhow!("cannot write {}: {err}", out.display()))?;
 
     // Report the content type we can infer rather than pretending to know what
     // the server meant it to be.
@@ -1462,7 +1509,11 @@ async fn cmd_raw(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         "png"
     } else if bytes.starts_with(b"\xff\xd8") {
         "jpeg"
-    } else if bytes.iter().take(64).all(|b| b.is_ascii_graphic() || *b == b'\n' || *b == b'\r') {
+    } else if bytes
+        .iter()
+        .take(64)
+        .all(|b| b.is_ascii_graphic() || *b == b'\n' || *b == b'\r')
+    {
         "text"
     } else {
         "unknown"
@@ -1667,7 +1718,10 @@ mod bulk_tests {
         });
         let targets = select_pending(&snapshot, &["tool.hooks".to_string()]);
         assert_eq!(
-            targets.iter().map(|t| t.approval_id.as_str()).collect::<Vec<_>>(),
+            targets
+                .iter()
+                .map(|t| t.approval_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "c"]
         );
     }
@@ -1785,7 +1839,11 @@ fn reject_selection_flags(args: &Args, action: &str) -> Result<()> {
     bail!(
         "{} {} only for `decide`, not `{action}`; `{action}` is already a read",
         mentioned.join(" / "),
-        if mentioned.len() == 1 { "applies" } else { "apply" }
+        if mentioned.len() == 1 {
+            "applies"
+        } else {
+            "apply"
+        }
     );
 }
 
@@ -1905,7 +1963,10 @@ async fn bulk_decide(client: &Arc<MuseClient>, args: &Args, rest: &[String]) -> 
         bail!(
             "{failed} of {} approvals were not decided; the summary above lists which, and \
              re-running would re-apply the ones that did succeed",
-            summary.get("attempted").and_then(Value::as_u64).unwrap_or(0)
+            summary
+                .get("attempted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
         );
     }
     Ok(())
@@ -2019,10 +2080,7 @@ fn approval_line(entry: &Value, tag: &str) -> String {
         .get("approval_id")
         .and_then(Value::as_str)
         .unwrap_or("-");
-    let status = entry
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
+    let status = entry.get("status").and_then(Value::as_str).unwrap_or("-");
     let reason = entry
         .get("decision_reason")
         .and_then(Value::as_str)

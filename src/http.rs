@@ -16,7 +16,9 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER,
+};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -216,10 +218,7 @@ impl MuseHttp {
         headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
         headers.insert(ORIGIN, HeaderValue::from_static(MUSE_BASE));
         headers.insert(REFERER, HeaderValue::from_static("https://muse.ai/"));
-        headers.insert(
-            "Sec-Fetch-Site",
-            HeaderValue::from_static("same-origin"),
-        );
+        headers.insert("Sec-Fetch-Site", HeaderValue::from_static("same-origin"));
         headers.insert("Sec-Fetch-Mode", HeaderValue::from_static("cors"));
         headers.insert("Sec-Fetch-Dest", HeaderValue::from_static("empty"));
         headers.insert(
@@ -254,7 +253,10 @@ impl MuseHttp {
             .await
             .context("muse.ai bootstrap navigation failed")?;
         if !response.status().is_success() {
-            bail!("muse.ai bootstrap navigation returned HTTP {}", response.status());
+            bail!(
+                "muse.ai bootstrap navigation returned HTTP {}",
+                response.status()
+            );
         }
         self.persist_cookies();
         Ok(())
@@ -307,16 +309,17 @@ impl MuseHttp {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!(
-                "{what} failed: HTTP {status}: {}",
-                truncate(&text, 600)
-            );
+            bail!("{what} failed: HTTP {status}: {}", truncate(&text, 600));
         }
         if text.trim().is_empty() {
             return Ok(json!({}));
         }
-        serde_json::from_str(&text)
-            .map_err(|err| anyhow!("{what} returned non-JSON payload ({err}): {}", truncate(&text, 400)))
+        serde_json::from_str(&text).map_err(|err| {
+            anyhow!(
+                "{what} returned non-JSON payload ({err}): {}",
+                truncate(&text, 400)
+            )
+        })
     }
 
     pub async fn restart_login(&mut self) -> Result<Value> {
@@ -391,7 +394,10 @@ impl MuseHttp {
 
     pub async fn auth_check(&mut self) -> Result<Value> {
         let mut headers = self.flow_headers(false);
-        headers.insert(REFERER, HeaderValue::from_static("https://muse.ai/thread/new"));
+        headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://muse.ai/thread/new"),
+        );
         let response = self
             .client
             .post(format!("{MUSE_BASE}/api/auth/check"))
@@ -401,7 +407,8 @@ impl MuseHttp {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         self.persist_cookies();
-        let mut value: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        let mut value: Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
         let derived_ok = status.is_success()
             && value
                 .as_object()
@@ -420,7 +427,6 @@ impl MuseHttp {
         Ok(value)
     }
 
-
     /// Fetch the shell document and pull the inline bootstrap object from it.
     pub async fn bootstrap(&mut self) -> Result<Bootstrap> {
         let response = self
@@ -437,8 +443,9 @@ impl MuseHttp {
         }
         let text = response.text().await?;
         self.persist_cookies();
-        let gateway = find_json_string(&text, "gatewayUrl")
-            .ok_or_else(|| anyhow!("bootstrap page did not expose gatewayUrl (is the session valid?)"))?;
+        let gateway = find_json_string(&text, "gatewayUrl").ok_or_else(|| {
+            anyhow!("bootstrap page did not expose gatewayUrl (is the session valid?)")
+        })?;
         Ok(Bootstrap {
             gateway_url: gateway,
             vm_name: find_json_string(&text, "vmName").unwrap_or_default(),
@@ -449,7 +456,6 @@ impl MuseHttp {
                 .replace('_', "-"),
         })
     }
-
 
     pub async fn hatch_token(&mut self, bootstrap: &Bootstrap) -> Result<Bootstrap> {
         let response = self
@@ -559,8 +565,7 @@ impl MuseHttp {
             request = request.header(CONTENT_TYPE, "application/json").json(&body);
         }
         let response = request.send().await?;
-        let value =
-            Self::expect_json(response, &format!("muse.ai {method} {path}")).await?;
+        let value = Self::expect_json(response, &format!("muse.ai {method} {path}")).await?;
         self.persist_cookies();
         Ok(value)
     }
@@ -632,10 +637,7 @@ fn find_json_string(html: &str, field: &str) -> Option<String> {
                                 '\\' => out.push('\\'),
                                 '/' => out.push('/'),
                                 'u' => {
-                                    let hex: String = body[index + 2..]
-                                        .chars()
-                                        .take(4)
-                                        .collect();
+                                    let hex: String = body[index + 2..].chars().take(4).collect();
                                     let _ = hex;
                                 }
                                 other => out.push(other),
@@ -755,18 +757,12 @@ mod tests {
     #[test]
     fn neither_variable_set_falls_through_to_the_os_location() {
         let path = resolve_state_path(lookup(&[("HOME", "/home/u")]));
-        assert_eq!(
-            path,
-            PathBuf::from("/home/u/.config/muse-mcp/session.json")
-        );
+        assert_eq!(path, PathBuf::from("/home/u/.config/muse-mcp/session.json"));
     }
 
     #[test]
     fn xdg_is_preferred_over_home() {
-        let path = resolve_state_path(lookup(&[
-            ("XDG_CONFIG_HOME", "/xdg"),
-            ("HOME", "/home/u"),
-        ]));
+        let path = resolve_state_path(lookup(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")]));
         assert_eq!(path, PathBuf::from("/xdg/muse-mcp/session.json"));
     }
 

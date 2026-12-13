@@ -136,13 +136,11 @@ impl Args {
     pub fn flag_u64(&self, name: &str) -> Result<Option<u64>> {
         match self.flag(name) {
             None => Ok(None),
-            Some(raw) => raw
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| anyhow::anyhow!("--{name} expects a non-negative integer, got `{raw}`")),
+            Some(raw) => raw.parse::<u64>().map(Some).map_err(|_| {
+                anyhow::anyhow!("--{name} expects a non-negative integer, got `{raw}`")
+            }),
         }
     }
-
 
     /// Positional by index with a helpful error instead of a silent default.
     pub fn positional(&self, index: usize, label: &str) -> Result<String> {
@@ -170,7 +168,6 @@ impl Args {
 pub fn render(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
-
 
 /// Truncate for table display only. Callers that must not lose bytes print the
 /// raw field separately; this helper is for scan-friendly columns.
@@ -215,16 +212,16 @@ mod tests {
     #[test]
     fn joins_remaining_positionals() {
         let parsed = args(&["chat", "run", "the", "tests", "--thread", "lab"]);
-        assert_eq!(
-            parsed.rest_joined(1).as_deref(),
-            Some("run the tests")
-        );
+        assert_eq!(parsed.rest_joined(1).as_deref(), Some("run the tests"));
     }
 
     #[test]
     fn keeps_non_ascii_intact() {
         let parsed = args(&["ask", "日本語のプロンプト", "--thread", "実験"]);
-        assert_eq!(parsed.positional(1, "prompt").unwrap(), "日本語のプロンプト");
+        assert_eq!(
+            parsed.positional(1, "prompt").unwrap(),
+            "日本語のプロンプト"
+        );
         assert_eq!(parsed.flag("thread"), Some("実験"));
     }
 
@@ -234,10 +231,7 @@ mod tests {
     fn boolean_switch_does_not_consume_the_next_positional() {
         let parsed = args(&["chat", "--no-wait", "hello world"]);
         assert!(parsed.has("no-wait"));
-        assert_eq!(
-            parsed.rest_joined(1).as_deref(),
-            Some("hello world")
-        );
+        assert_eq!(parsed.rest_joined(1).as_deref(), Some("hello world"));
     }
 
     #[test]

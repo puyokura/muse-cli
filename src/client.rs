@@ -313,10 +313,7 @@ mod tests {
     /// A client whose state path lives in a test-only directory, so the device
     /// marker `MuseClient::new` writes lands there instead of in the repo.
     fn scratch_client() -> (MuseClient, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "muse-conn-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("muse-conn-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("session.json");
         let client = MuseClient::new(path).expect("client");
@@ -330,11 +327,8 @@ mod tests {
         dead.close().await;
         *client.connection.lock().await = Some(dead.clone());
 
-        let waited = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client.reusable_cached(),
-        )
-        .await;
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_secs(2), client.reusable_cached()).await;
         let result = waited.expect("eviction must not wait on a guard it already holds");
         assert!(result.is_none(), "a dead handle must not be handed back");
         assert!(
@@ -350,7 +344,10 @@ mod tests {
         let live = Arc::new(crate::transport::HatchConnection::detached());
         *client.connection.lock().await = Some(live.clone());
         let reused = client.reusable_cached().await.expect("live handle");
-        assert!(Arc::ptr_eq(&reused, &live), "the cached handle must be reused");
+        assert!(
+            Arc::ptr_eq(&reused, &live),
+            "the cached handle must be reused"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -438,10 +435,16 @@ mod tests {
     #[test]
     fn envelope_unwrap_keeps_plain_payloads() {
         let wrapped = json!({"ok": true, "result": {"sessions": []}});
-        assert_eq!(unwrap_envelope(wrapped).expect("unwrap")["sessions"], json!([]));
+        assert_eq!(
+            unwrap_envelope(wrapped).expect("unwrap")["sessions"],
+            json!([])
+        );
 
         let plain = json!({"sessions": []});
-        assert_eq!(unwrap_envelope(plain).expect("plain")["sessions"], json!([]));
+        assert_eq!(
+            unwrap_envelope(plain).expect("plain")["sessions"],
+            json!([])
+        );
 
         let failed = json!({"ok": false, "error": {"code": "x"}});
         assert_eq!(unwrap_envelope(failed).expect("error")["ok"], json!(false));
@@ -470,8 +473,14 @@ mod tests {
         assert_eq!(mime_for(&PathBuf::from("a.JPG")), "image/jpeg");
         assert_eq!(mime_for(&PathBuf::from("a.pdf")), "application/pdf");
         assert_eq!(mime_for(&PathBuf::from("a.md")), "text/plain");
-        assert_eq!(mime_for(&PathBuf::from("a.zzz")), "application/octet-stream");
-        assert_eq!(mime_for(&PathBuf::from("noext")), "application/octet-stream");
+        assert_eq!(
+            mime_for(&PathBuf::from("a.zzz")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            mime_for(&PathBuf::from("noext")),
+            "application/octet-stream"
+        );
     }
 
     #[test]
@@ -484,7 +493,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let message = format!("{}", outcome.expect_err("not an image"));
         assert!(message.contains("not an image"), "got: {message}");
-        assert!(message.contains("--file"), "the fix should be named: {message}");
+        assert!(
+            message.contains("--file"),
+            "the fix should be named: {message}"
+        );
     }
 
     #[test]
@@ -502,7 +514,10 @@ mod tests {
 
     #[test]
     fn attachment_limits_are_enforced() {
-        assert!(IMAGE_LIMIT < FILE_LIMIT, "files should allow more than images");
+        assert!(
+            IMAGE_LIMIT < FILE_LIMIT,
+            "files should allow more than images"
+        );
         let dir = std::env::temp_dir().join("muse-mime-test-big");
         std::fs::create_dir_all(&dir).expect("temp dir");
         let big = dir.join("big.png");
@@ -521,20 +536,16 @@ mod tests {
         assert_eq!(decoded, bytes);
         assert!(base64_decode("not base64!").is_err());
     }
-
 }
 
 /// `status` of an event, from the event or from `payload`.
 fn event_status(event: &Value) -> Option<&str> {
-    event
-        .get("status")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            event
-                .get("payload")
-                .and_then(|payload| payload.get("status"))
-                .and_then(Value::as_str)
-        })
+    event.get("status").and_then(Value::as_str).or_else(|| {
+        event
+            .get("payload")
+            .and_then(|payload| payload.get("status"))
+            .and_then(Value::as_str)
+    })
 }
 
 /// Whether the gateway marks this event as still being generated.
@@ -596,7 +607,11 @@ fn fallback_candidate(history: &Value, sent_message_id: Option<&str>) -> Option<
         .and_then(Value::as_str)
         .map(|name| name.starts_with("message.assistant"))
         .unwrap_or(false);
-    let first_candidate = if anchored_is_assistant { anchor } else { anchor + 1 };
+    let first_candidate = if anchored_is_assistant {
+        anchor
+    } else {
+        anchor + 1
+    };
     let is_assistant = |event: &Value| {
         event
             .get("event_name")
@@ -708,15 +723,12 @@ fn find_turn_reply(history: &Value, sent_message_id: Option<&str>) -> Option<(Va
     // yet, and accepting it returns a truncated answer (observed: a bare ```
     // fence instead of the command output).
     let is_settled = |event: &Value| {
-        let status = event
-            .get("status")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                event
-                    .get("payload")
-                    .and_then(|payload| payload.get("status"))
-                    .and_then(Value::as_str)
-            });
+        let status = event.get("status").and_then(Value::as_str).or_else(|| {
+            event
+                .get("payload")
+                .and_then(|payload| payload.get("status"))
+                .and_then(Value::as_str)
+        });
         matches!(status, Some("completed") | Some("failed") | Some("error"))
     };
     let is_ready =
@@ -964,12 +976,7 @@ impl MuseClient {
         }
     }
 
-    async fn rpc(
-        &self,
-        method: &str,
-        path: &str,
-        params: Option<Value>,
-    ) -> Result<Value> {
+    async fn rpc(&self, method: &str, path: &str, params: Option<Value>) -> Result<Value> {
         // A socket can die between "connect" and the request being written.
         // `connect` already replaces a handle it knows is closed, but the
         // closure can land afterwards, so one fresh dial covers the remaining
@@ -979,9 +986,7 @@ impl MuseClient {
             attempt += 1;
             match self.rpc_once(method, path, params.clone()).await {
                 Ok(value) => return Ok(value),
-                Err(err)
-                    if looks_like_a_dead_socket(&err) && attempt < RECONNECT_ATTEMPTS =>
-                {
+                Err(err) if looks_like_a_dead_socket(&err) && attempt < RECONNECT_ATTEMPTS => {
                     tracing::info!(
                         target: "muse_mcp::noise",
                         path,
@@ -1012,12 +1017,9 @@ impl MuseClient {
         // only sees the retry when that fails too.
         let recovered = {
             let mut http = self.http.lock().await;
-            http.auth_check().await.map(|check| {
-                check
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
+            http.auth_check()
+                .await
+                .map(|check| check.get("ok").and_then(Value::as_bool).unwrap_or(false))
         };
         match recovered {
             Ok(true) => {
@@ -1028,20 +1030,17 @@ impl MuseClient {
                 self.disconnect().await;
                 self.rpc_once(method, path, params).await
             }
-            Ok(false) => Err(err
-                .context("401 and the stored session no longer validates; run `muse login`")),
-            Err(recover_err) => Err(err
-                .context(format!("401 and the credential refresh failed: {recover_err}"))),
+            Ok(false) => {
+                Err(err.context("401 and the stored session no longer validates; run `muse login`"))
+            }
+            Err(recover_err) => Err(err.context(format!(
+                "401 and the credential refresh failed: {recover_err}"
+            ))),
         }
     }
 
     /// One attempt with no recovery, so the retry path cannot loop.
-    async fn rpc_once(
-        &self,
-        method: &str,
-        path: &str,
-        params: Option<Value>,
-    ) -> Result<Value> {
+    async fn rpc_once(&self, method: &str, path: &str, params: Option<Value>) -> Result<Value> {
         let connection = self.connect().await?;
         let response = connection
             .request(method, path, params, 0, RPC_TIMEOUT)
@@ -1132,7 +1131,8 @@ impl MuseClient {
     /// Archived conversations. They are omitted from the default listing, so
     /// resolving an archived thread needs this separate view.
     pub async fn archived_sessions(&self) -> Result<Value> {
-        self.rpc("GET", "/api/session/list?view=archived", None).await
+        self.rpc("GET", "/api/session/list?view=archived", None)
+            .await
     }
 
     pub async fn history(&self, session_id: Option<&str>, limit: u32) -> Result<Value> {
@@ -1146,12 +1146,7 @@ impl MuseClient {
     /// Escape hatch for Hatch routes that do not yet have a dedicated tool.
     /// Any verb and path reaches the gateway's daemon service unchanged, so new
     /// server routes can be exercised without rebuilding the client.
-    pub async fn raw_rpc(
-        &self,
-        method: &str,
-        path: &str,
-        params: Option<Value>,
-    ) -> Result<Value> {
+    pub async fn raw_rpc(&self, method: &str, path: &str, params: Option<Value>) -> Result<Value> {
         self.raw_rpc_on(method, path, params, crate::wire::SERVICE_DAEMON)
             .await
     }
@@ -1193,7 +1188,10 @@ impl MuseClient {
             .await?;
         let response = response.ensure_ok()?;
         if !response.is_json() {
-            bail!("{path} returned {} bytes of binary data", response.body.len());
+            bail!(
+                "{path} returned {} bytes of binary data",
+                response.body.len()
+            );
         }
         Ok(unwrap_envelope(response.json()?)?)
     }
@@ -1450,10 +1448,7 @@ impl MuseClient {
     pub async fn fs_search(&self, query: &str, extensions: &[String]) -> Result<Value> {
         let mut payload = serde_json::Map::new();
         if !query.trim().is_empty() {
-            payload.insert(
-                "name".to_string(),
-                json!({ "contains": query.trim() }),
-            );
+            payload.insert("name".to_string(), json!({ "contains": query.trim() }));
         }
         if !extensions.is_empty() {
             payload.insert("extensions".to_string(), json!(extensions));
@@ -1504,13 +1499,7 @@ impl MuseClient {
         let route = format!("/fs/raw/{}", urlencode_path(&normalized));
         let connection = self.connect().await?;
         let response = connection
-            .request(
-                "GET",
-                &route,
-                None,
-                0,
-                std::time::Duration::from_secs(300),
-            )
+            .request("GET", &route, None, 0, std::time::Duration::from_secs(300))
             .await?
             .ensure_ok()?;
         let truncated = response.body.len() > max_bytes;
@@ -1546,7 +1535,10 @@ impl MuseClient {
             .await?;
         let response = response.ensure_ok()?;
         if !response.is_json() {
-            bail!("/fs/write returned {} bytes of binary data", response.body.len());
+            bail!(
+                "/fs/write returned {} bytes of binary data",
+                response.body.len()
+            );
         }
         Ok(unwrap_envelope(response.json()?)?)
     }
@@ -1657,7 +1649,8 @@ impl MuseClient {
             if read == 0 {
                 bail!("local file ended after {} of {total_chunks} chunks", index);
             }
-            self.write_chunk(target, &buffer[..read], index != 0).await?;
+            self.write_chunk(target, &buffer[..read], index != 0)
+                .await?;
         }
         Ok(())
     }
@@ -1704,7 +1697,10 @@ fn load_or_create_device_id(state_path: &Path) -> String {
             }
         }
     }
-    let _ = std::fs::write(&marker, serde_json::to_string_pretty(&json!({ "device_id": id })).unwrap_or_default());
+    let _ = std::fs::write(
+        &marker,
+        serde_json::to_string_pretty(&json!({ "device_id": id })).unwrap_or_default(),
+    );
     id
 }
 
@@ -1730,7 +1726,8 @@ pub fn normalize_gateway_path(value: &str) -> String {
     if parts.is_empty() {
         return String::new();
     }
-    let rebased: Vec<&str> = if let Some(index) = parts.iter().position(|part| *part == "workspace") {
+    let rebased: Vec<&str> = if let Some(index) = parts.iter().position(|part| *part == "workspace")
+    {
         parts[index..].to_vec()
     } else if parts.len() >= 3 && (parts[0] == "home" || parts[0] == "Users") {
         parts[2..].to_vec()
@@ -1757,7 +1754,6 @@ pub fn base64_encode(data: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(data)
 }
-
 
 /// How an attachment should be delivered.
 ///

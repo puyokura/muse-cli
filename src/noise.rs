@@ -211,7 +211,10 @@ impl Initiator {
 
     pub fn read_message2(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
         if message.len() < 96 {
-            return Err(format!("noise: message2 too short ({} bytes)", message.len()));
+            return Err(format!(
+                "noise: message2 too short ({} bytes)",
+                message.len()
+            ));
         }
         let secret = self
             .ephemeral
@@ -361,13 +364,11 @@ pub mod testing {
                 .symmetric
                 .decrypt_and_hash(&message[..48])
                 .expect("initiator static");
-            let shared = self
-                .ephemeral
-                .diffie_hellman(&{
-                    let mut key = [0u8; 32];
-                    key.copy_from_slice(&remote_static);
-                    PublicKey::from(key)
-                });
+            let shared = self.ephemeral.diffie_hellman(&{
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&remote_static);
+                PublicKey::from(key)
+            });
             self.symmetric.mix_key(shared.as_bytes());
             let payload = self
                 .symmetric
@@ -395,7 +396,11 @@ mod tests {
         let message1 = initiator.write_message1();
         // Message 1 has no key yet: the payload is emitted as plaintext even
         // though it goes through encrypt_and_hash.
-        assert_eq!(message1.len(), 32 + 34, "ephemeral public key + client nonce");
+        assert_eq!(
+            message1.len(),
+            32 + 34,
+            "ephemeral public key + client nonce"
+        );
 
         let mut responder = Responder::new();
         responder.read_message1(&message1);

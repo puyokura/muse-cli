@@ -6,8 +6,8 @@ use crate::client::MuseClient;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::BufRead;
-use tokio::io::AsyncWriteExt;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -78,13 +78,17 @@ impl Server {
             let request: Value = match serde_json::from_str(trimmed) {
                 Ok(value) => value,
                 Err(err) => {
-                    let response = error_response(Value::Null, -32700, &format!("parse error: {err}"));
+                    let response =
+                        error_response(Value::Null, -32700, &format!("parse error: {err}"));
                     write_line(&stdout, &response.to_string()).await;
                     continue;
                 }
             };
             let id = request.get("id").cloned();
-            let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+            let method = request
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let params = request.get("params").cloned().unwrap_or(Value::Null);
 
             if let Some(outcome) = self.dispatch(&method, params, &id, &stdout).await {
@@ -147,17 +151,13 @@ impl Server {
                 });
                 None
             }
-            other => Some(Err((-32601, format!("method not found: {other}"))))
+            other => Some(Err((-32601, format!("method not found: {other}")))),
         }
     }
-
 }
 
 /// Run one tool and wrap the result in the MCP content envelope.
-async fn call_tool(
-    client: &Arc<MuseClient>,
-    params: Value,
-) -> Result<Value, (i64, String)> {
+async fn call_tool(client: &Arc<MuseClient>, params: Value) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)

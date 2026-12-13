@@ -208,8 +208,12 @@ impl ApplicationResponse {
                     let mut val = String::new();
                     for (f2, v2) in fields(inner)? {
                         match (f2, v2) {
-                            (1, Field::Bytes(raw)) => key = String::from_utf8_lossy(raw).into_owned(),
-                            (2, Field::Bytes(raw)) => val = String::from_utf8_lossy(raw).into_owned(),
+                            (1, Field::Bytes(raw)) => {
+                                key = String::from_utf8_lossy(raw).into_owned()
+                            }
+                            (2, Field::Bytes(raw)) => {
+                                val = String::from_utf8_lossy(raw).into_owned()
+                            }
                             _ => {}
                         }
                     }
@@ -428,10 +432,13 @@ impl Reassembler {
             return Err("noise chunk payload too large".to_string());
         }
 
-        let entry = self
-            .pending
-            .entry(chunk.chunk_id)
-            .or_insert_with(|| (chunk.total_chunks, vec![None; chunk.total_chunks as usize], 0));
+        let entry = self.pending.entry(chunk.chunk_id).or_insert_with(|| {
+            (
+                chunk.total_chunks,
+                vec![None; chunk.total_chunks as usize],
+                0,
+            )
+        });
         if entry.0 != chunk.total_chunks {
             self.pending.remove(&chunk.chunk_id);
             return Err("noise chunk has inconsistent total_chunks".to_string());
@@ -533,7 +540,10 @@ mod tests {
 
     #[test]
     fn body_chunk_and_reset_frames_decode() {
-        let chunk = f_bytes(1, b"chunk").into_iter().chain(f_bool(2, true)).collect::<Vec<u8>>();
+        let chunk = f_bytes(1, b"chunk")
+            .into_iter()
+            .chain(f_bool(2, true))
+            .collect::<Vec<u8>>();
         let mut frame = f_varint(1, 3);
         frame.extend_from_slice(&f_bytes(4, &chunk));
         match decode_service_frame(&frame).expect("chunk").payload {
@@ -544,7 +554,10 @@ mod tests {
             _ => panic!("expected a body chunk"),
         }
 
-        let reset = f_varint(1, 4294967296u64).into_iter().chain(f_string(2, "closed")).collect::<Vec<u8>>();
+        let reset = f_varint(1, 4294967296u64)
+            .into_iter()
+            .chain(f_string(2, "closed"))
+            .collect::<Vec<u8>>();
         let mut frame = f_varint(1, 5);
         frame.extend_from_slice(&f_bytes(5, &reset));
         match decode_service_frame(&frame).expect("reset").payload {
