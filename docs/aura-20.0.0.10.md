@@ -50,13 +50,23 @@ Artifact: `Muse from Meta_v20.0.0.12.143_apkpure.com.apk` (baseline: `19.0.0.18.
 - 手書き protobuf のフィールド名（`service`、`payload`、`reset`、`verb`、`framing`、`chunk_index`）は両版に存在
 - wire 定義クラス（`JarvisProtocol` / `StefiProtocol` / `NoiseChunk` / `ServiceFrame` 系）は 59 対 59。差分は Kotlin 合成メソッドの番号（`$6` -> `$7`）だけで、その literal 集合は同一
 
+## Live verification
+
+2026-12-13、実アカウント（viewer 1352809671259466）で読み取り系を実測した。20.0.0.12.143 のバックエンドに対して、次の経路がすべて成功した。
+
+- `status` / `doctor --live`（state, auth, gateway, model, sessions すべて ok、sessions は 122 件）
+- `ping`、`model`（`auto/auto`）、`quota`、`usage`、`threads`
+- `fs ls`、`fs stat /AGENTS.md`（`kind: file` と `modified_ms` を返す）
+- `approvals list --pending-only`（`pending_count: 0`）
+- `rpc GET /api/identity`、`/api/activity`、`/api/session/list`
+- `history`、`wake`、`settings`
+
+`fs stat /etc/os-release` は HTTP 404 `path not found` を返した。これは存在しないパスへの要求で、`/AGENTS.md` では成功するため経路の互換性問題ではない。
+
 ## Not verified
 
-- ライブ実測は行えていない。作業時点で保存済みセッションが `401 hatchAdmissionInvalidated` を返し、`doctor --live` は `auth fail` / `gateway fail` になった。`batch-decide` 含む読み取り系は通っていない
-- 書き込み系（`chat` 送信、`fs write` / `rm`、`approvals decide`、OTP `login`）は未実行
+- 書き込み系（`chat` 送信、`fs write` / `rm`、`approvals decide`、OTP `login` の再実行）は未実行
 
 ## Verdict
 
-`wire.rs`、`transport.rs`、`client.rs`、`http.rs` に 20.0.0.10.143 由来の変更は不要。クライアントが依存する経路・ヘッダ・イベント種別・wire 定義はすべて一致し、唯一の削除 `fs/thumbnail/` は未使用。
-
-ライブ確認だけが未了で、これはセッション失効によるもので APK 側の変更とは無関係。
+`wire.rs`、`transport.rs`、`client.rs`、`http.rs` に 20.x 由来の変更は不要。クライアントが依存する経路・ヘッダ・イベント種別・wire 定義はすべて一致し、唯一の削除 `fs/thumbnail/` は未使用。読み取り系は 20.0.0.12.143 のバックエンドに対して実測で通った。
