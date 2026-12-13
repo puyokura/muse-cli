@@ -6,8 +6,8 @@
 use crate::noise::CipherState;
 use crate::wire::{
     decode_service_frame, decode_service_response, encode_service_frame_request,
-    encode_service_request, split_noise_payload, ApplicationRequest, ApplicationResponse, FramePayload,
-    Header, Reassembler, SERVICE_DAEMON,
+    encode_service_request, split_noise_payload, ApplicationRequest, ApplicationResponse,
+    FramePayload, Header, Reassembler, SERVICE_DAEMON,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -46,8 +46,10 @@ impl RpcResponse {
             .iter()
             .find(|byte| !byte.is_ascii_whitespace())
             .copied();
-        matches!(head, Some(b'{') | Some(b'[') | Some(b'"') | Some(b't') | Some(b'f'))
-            || self.body.is_empty()
+        matches!(
+            head,
+            Some(b'{') | Some(b'[') | Some(b'"') | Some(b't') | Some(b'f')
+        ) || self.body.is_empty()
     }
 
     pub fn text(&self) -> String {
@@ -142,15 +144,18 @@ pub struct HatchConnection {
 ///
 /// `lookup` is injected so the decision can be tested without touching the
 /// process environment, which is shared across parallel tests.
-pub fn proxy_url_for_host(host: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<url::Url> {
-    let names = [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ];
+pub fn proxy_url_for_host(
+    host: &str,
+    secure: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<url::Url> {
+    // curl's precedence: the scheme's own variable, then ALL_PROXY. A plain
+    // HTTP_PROXY must not silently capture a wss:// dial.
+    let names: [&str; 4] = if secure {
+        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
     let raw = names.iter().find_map(|name| {
         lookup(name)
             .map(|value| value.trim().to_string())
@@ -255,7 +260,10 @@ async fn open_tunnel(proxy: &url::Url, authority: &str) -> Result<tokio::net::Tc
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("?");
-    let ok = status.parse::<u16>().map(|code| (200..300).contains(&code)).unwrap_or(false);
+    let ok = status
+        .parse::<u16>()
+        .map(|code| (200..300).contains(&code))
+        .unwrap_or(false);
     if !ok {
         bail!("the proxy refused CONNECT {authority}: HTTP {status}");
     }
@@ -279,9 +287,11 @@ async fn dial_websocket(
         .ok_or_else(|| anyhow!("the websocket URL has no host"))?
         .to_string();
     let secure = parsed.scheme() == "wss";
-    let port = parsed.port_or_known_default().unwrap_or(if secure { 443 } else { 80 });
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if secure { 443 } else { 80 });
 
-    let Some(proxy) = proxy_url_for_host(&host, |name| std::env::var(name).ok()) else {
+    let Some(proxy) = proxy_url_for_host(&host, secure, |name| std::env::var(name).ok()) else {
         return tokio_tungstenite::connect_async(ws_url)
             .await
             .map_err(|err| anyhow!("{err}"));
@@ -320,7 +330,9 @@ impl HatchConnection {
             Message::Binary(data) => data,
             Message::Close(frame) => bail!(
                 "Hatch closed the socket during the Noise handshake: {}",
-                frame.map(|f| format!("{} {}", f.code, f.reason)).unwrap_or_default()
+                frame
+                    .map(|f| format!("{} {}", f.code, f.reason))
+                    .unwrap_or_default()
             ),
             other => bail!("expected a binary Noise handshake message, got {other:?}"),
         };
@@ -362,8 +374,7 @@ impl HatchConnection {
                             // Close frame. Silence is still a death, and a `None`
                             // reason here is what let a zombie handle survive in
                             // the cache.
-                            *closed.lock().await =
-                                Some("gateway ended the stream".to_string());
+                            *closed.lock().await = Some("gateway ended the stream".to_string());
                             break;
                         }
                     };
@@ -431,8 +442,7 @@ impl HatchConnection {
                             }
                         }
                         Err(err) => {
-                            *closed.lock().await =
-                                Some(format!("noise seal failed: {err}"));
+                            *closed.lock().await = Some(format!("noise seal failed: {err}"));
                             return;
                         }
                     }
@@ -516,7 +526,6 @@ impl HatchConnection {
             .await
     }
 
-
     /// Same as [`Self::request`] with caller-supplied headers on the wire.
     pub async fn request_with_headers(
         &self,
@@ -528,8 +537,9 @@ impl HatchConnection {
         extra: &[Header],
     ) -> Result<RpcResponse> {
         let (path, body, json_body) = encode_request(method, path, params)?;
-        let (stream_id, mut receiver) =
-            self.open_stream(method, &path, body, json_body, service, extra).await?;
+        let (stream_id, mut receiver) = self
+            .open_stream(method, &path, body, json_body, service, extra)
+            .await?;
 
         let result = tokio::time::timeout(timeout, async {
             let mut status = 0u32;
@@ -615,8 +625,6 @@ impl HatchConnection {
         }
     }
 
-
-
     /// POST a streaming endpoint and collect newline-delimited JSON events until
     /// the deadline or `max_events`. `extra` carries caller headers onto the wire.
     pub async fn stream_events(
@@ -628,8 +636,9 @@ impl HatchConnection {
         extra: &[Header],
     ) -> Result<Vec<serde_json::Value>> {
         let (path, body, json_body) = encode_request("POST", path, Some(params))?;
-        let (stream_id, mut receiver) =
-            self.open_stream("POST", &path, body, json_body, SERVICE_DAEMON, extra).await?;
+        let (stream_id, mut receiver) = self
+            .open_stream("POST", &path, body, json_body, SERVICE_DAEMON, extra)
+            .await?;
         let mut buffer: Vec<u8> = Vec::new();
         let mut events = Vec::new();
 
@@ -791,7 +800,6 @@ impl HatchConnection {
     pub async fn closed_reason(&self) -> Option<String> {
         self.closed.lock().await.clone()
     }
-
 }
 
 fn encode_request(
@@ -818,7 +826,11 @@ fn encode_request(
                 })
                 .collect();
             let separator = if path.contains('?') { '&' } else { '?' };
-            Ok((format!("{path}{separator}{}", pairs.join("&")), Vec::new(), false))
+            Ok((
+                format!("{path}{separator}{}", pairs.join("&")),
+                Vec::new(),
+                false,
+            ))
         }
         _ => {
             let value = params.unwrap_or_else(|| serde_json::json!({}));
@@ -847,7 +859,10 @@ fn redact_url(url: &str) -> String {
         return "<unparsable websocket url>".to_string();
     };
     let keys: Vec<String> = parsed.query_pairs().map(|(k, _)| k.to_string()).collect();
-    if keys.iter().any(|k| k == "auth_token" || k == "notary_token") {
+    if keys
+        .iter()
+        .any(|k| k == "auth_token" || k == "notary_token")
+    {
         let host = parsed.host_str().unwrap_or("unknown").to_string();
         let vm_id = parsed
             .query_pairs()
@@ -1027,13 +1042,19 @@ mod tests {
             Some(Ok(Message::Binary(data))) => data,
             other => bail!("fake gateway wanted message1, got {other:?}"),
         };
-        responder.try_read_message1(&message1).map_err(anyhow::Error::msg)?;
-        socket.send(Message::Binary(responder.write_message2())).await?;
+        responder
+            .try_read_message1(&message1)
+            .map_err(anyhow::Error::msg)?;
+        socket
+            .send(Message::Binary(responder.write_message2()))
+            .await?;
         let message3 = match socket.next().await {
             Some(Ok(Message::Binary(data))) => data,
             other => bail!("fake gateway wanted message3, got {other:?}"),
         };
-        responder.try_read_message3(&message3).map_err(anyhow::Error::msg)?;
+        responder
+            .try_read_message3(&message3)
+            .map_err(anyhow::Error::msg)?;
         // `Responder::split` already returns the responder's pair in (send,
         // receive) order, so each half is used for what it actually does.
         let (mut send, mut receive) = responder.split();
@@ -1041,7 +1062,9 @@ mod tests {
         let mut answered = 0i64;
 
         while let Some(Ok(message)) = socket.next().await {
-            let Message::Binary(data) = message else { continue };
+            let Message::Binary(data) = message else {
+                continue;
+            };
             let plain = receive.open(b"", &data).map_err(anyhow::Error::msg)?;
             let Some(assembled) = reassembler.feed(&plain).map_err(anyhow::Error::msg)? else {
                 continue;
@@ -1051,25 +1074,20 @@ mod tests {
             // envelope this file decodes elsewhere. Pull the payload by field
             // number instead of reusing the response decoder.
             let mut service_frame: Option<Vec<u8>> = None;
-            for (field, value) in crate::wire::fields(&assembled)
-                .map_err(anyhow::Error::msg)?
-            {
+            for (field, value) in crate::wire::fields(&assembled).map_err(anyhow::Error::msg)? {
                 if let (2, crate::wire::Field::Bytes(raw)) = (field, value) {
                     service_frame = Some(raw.to_vec());
                 }
             }
-            let service_frame = service_frame.ok_or_else(|| {
-                anyhow!("fake gateway: request envelope carried no payload")
-            })?;
+            let service_frame = service_frame
+                .ok_or_else(|| anyhow!("fake gateway: request envelope carried no payload"))?;
             // Only the stream id is needed: this gateway answers every route the
             // same way, which is enough to tell "the call completed" from "the
             // wire went quiet".
             let mut stream_id = 0i64;
             let mut request_path: Option<String> = None;
             let mut nested: Option<Vec<u8>> = None;
-            for (field, value) in crate::wire::fields(&service_frame)
-                .map_err(anyhow::Error::msg)?
-            {
+            for (field, value) in crate::wire::fields(&service_frame).map_err(anyhow::Error::msg)? {
                 match (field, value) {
                     (1, crate::wire::Field::Varint(raw)) => stream_id = raw as i64,
                     // ApplicationRequest is field 2; its own field 2 is the path.
@@ -1078,9 +1096,7 @@ mod tests {
                 }
             }
             if let Some(nested) = nested {
-                for (field, value) in crate::wire::fields(&nested)
-                    .map_err(anyhow::Error::msg)?
-                {
+                for (field, value) in crate::wire::fields(&nested).map_err(anyhow::Error::msg)? {
                     if let (2, crate::wire::Field::Bytes(raw)) = (field, value) {
                         request_path = Some(String::from_utf8_lossy(raw).into_owned());
                     }
@@ -1119,14 +1135,25 @@ mod tests {
             .await
             .expect("dial");
         let attempted = connection
-            .request("POST", "/api/ping", Some(serde_json::json!({})), SERVICE_DAEMON, std::time::Duration::from_secs(10))
+            .request(
+                "POST",
+                "/api/ping",
+                Some(serde_json::json!({})),
+                SERVICE_DAEMON,
+                std::time::Duration::from_secs(10),
+            )
             .await;
         if attempted.is_err() {
-            panic!("ping failed: {attempted:?}; gateway said: {:?}", gateway.take_errors().await);
+            panic!(
+                "ping failed: {attempted:?}; gateway said: {:?}",
+                gateway.take_errors().await
+            );
         }
         let response = attempted.expect("ping");
         assert_eq!(response.status, 200);
-        assert!(response.json().expect("json")["result"]["pong"].as_bool().unwrap());
+        assert!(response.json().expect("json")["result"]["pong"]
+            .as_bool()
+            .unwrap());
         assert_eq!(gateway.connections(), 1, "one dial, one socket");
         connection.close().await;
     }
@@ -1163,7 +1190,13 @@ mod tests {
             .await
             .expect("second dial");
         fresh
-            .request("POST", "/api/ping", Some(serde_json::json!({})), SERVICE_DAEMON, std::time::Duration::from_secs(10))
+            .request(
+                "POST",
+                "/api/ping",
+                Some(serde_json::json!({})),
+                SERVICE_DAEMON,
+                std::time::Duration::from_secs(10),
+            )
             .await
             .expect("ping after recovery");
         fresh.close().await;
@@ -1174,20 +1207,36 @@ mod tests {
     // hang-up covered separately.
     #[tokio::test]
     async fn a_gateway_close_frame_is_recorded_with_its_code() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let port = listener.local_addr().expect("addr").port();
         tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else { return };
-            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else { return };
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
             use crate::noise::testing::Responder;
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
             let mut responder = Responder::new();
-            let Some(Ok(Message::Binary(m1))) = socket.next().await else { return };
-            if responder.try_read_message1(&m1).is_err() { return }
-            let _ = socket.send(Message::Binary(responder.write_message2())).await;
-            let Some(Ok(Message::Binary(m3))) = socket.next().await else { return };
-            if responder.try_read_message3(&m3).is_err() { return }
+            let Some(Ok(Message::Binary(m1))) = socket.next().await else {
+                return;
+            };
+            if responder.try_read_message1(&m1).is_err() {
+                return;
+            }
+            let _ = socket
+                .send(Message::Binary(responder.write_message2()))
+                .await;
+            let Some(Ok(Message::Binary(m3))) = socket.next().await else {
+                return;
+            };
+            if responder.try_read_message3(&m3).is_err() {
+                return;
+            }
             let _ = socket
                 .send(Message::Close(Some(
                     tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -1274,20 +1323,36 @@ mod tests {
     // socket nobody was reading. This is the "silent death" half of the wedge.
     #[tokio::test]
     async fn a_silent_hangup_is_still_recorded() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let port = listener.local_addr().expect("addr").port();
         tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else { return };
-            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else { return };
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
             use crate::noise::testing::Responder;
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
             let mut responder = Responder::new();
-            let Some(Ok(Message::Binary(m1))) = socket.next().await else { return };
-            if responder.try_read_message1(&m1).is_err() { return }
-            let _ = socket.send(Message::Binary(responder.write_message2())).await;
-            let Some(Ok(Message::Binary(m3))) = socket.next().await else { return };
-            if responder.try_read_message3(&m3).is_err() { return }
+            let Some(Ok(Message::Binary(m1))) = socket.next().await else {
+                return;
+            };
+            if responder.try_read_message1(&m1).is_err() {
+                return;
+            }
+            let _ = socket
+                .send(Message::Binary(responder.write_message2()))
+                .await;
+            let Some(Ok(Message::Binary(m3))) = socket.next().await else {
+                return;
+            };
+            if responder.try_read_message3(&m3).is_err() {
+                return;
+            }
             // Hang up with no Close frame, which is what a dropped gateway looks like.
             drop(socket);
         });
@@ -1480,10 +1545,7 @@ mod tests {
         };
         let encoded = request.encode();
         let decoded = fields(&encoded).expect("parse");
-        let header_count = decoded
-            .iter()
-            .filter(|(field, _)| *field == 3)
-            .count();
+        let header_count = decoded.iter().filter(|(field, _)| *field == 3).count();
         assert_eq!(header_count, expected);
     }
 }
@@ -1496,7 +1558,9 @@ mod proxy_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn lookup_from(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    fn lookup_from(
+        pairs: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> {
         move |name: &str| {
             pairs
                 .iter()
@@ -1508,13 +1572,13 @@ mod proxy_tests {
     #[test]
     fn no_variable_means_no_proxy() {
         let lookup = lookup_from(&[]);
-        assert!(proxy_url_for_host("vm.meta.ai", lookup).is_none());
+        assert!(proxy_url_for_host("vm.meta.ai", true, lookup).is_none());
     }
 
     #[test]
     fn empty_variable_is_ignored() {
         let lookup = lookup_from(&[("HTTPS_PROXY", "   ")]);
-        assert!(proxy_url_for_host("vm.meta.ai", lookup).is_none());
+        assert!(proxy_url_for_host("vm.meta.ai", true, lookup).is_none());
     }
 
     #[test]
@@ -1523,7 +1587,7 @@ mod proxy_tests {
             ("HTTPS_PROXY", "http://10.0.0.1:3128"),
             ("ALL_PROXY", "socks5://10.0.0.2:1080"),
         ]);
-        let proxy = proxy_url_for_host("vm.meta.ai", lookup).expect("proxy");
+        let proxy = proxy_url_for_host("vm.meta.ai", true, lookup).expect("proxy");
         assert_eq!(proxy.host_str(), Some("10.0.0.1"));
         assert_eq!(proxy.port(), Some(3128));
     }
@@ -1531,7 +1595,7 @@ mod proxy_tests {
     #[test]
     fn a_host_port_without_a_scheme_still_parses() {
         let lookup = lookup_from(&[("https_proxy", "10.0.0.1:8888")]);
-        let proxy = proxy_url_for_host("vm.meta.ai", lookup).expect("proxy");
+        let proxy = proxy_url_for_host("vm.meta.ai", true, lookup).expect("proxy");
         assert_eq!(proxy.port(), Some(8888));
     }
 
@@ -1541,24 +1605,39 @@ mod proxy_tests {
             ("HTTPS_PROXY", "http://10.0.0.1:3128"),
             ("NO_PROXY", "vm.meta.ai, muse.ai"),
         ]);
-        assert!(proxy_url_for_host("vm.meta.ai", &lookup).is_none());
+        assert!(proxy_url_for_host("vm.meta.ai", true, &lookup).is_none());
         // A parent entry covers a child host.
-        assert!(proxy_url_for_host("api.muse.ai", &lookup).is_none());
+        assert!(proxy_url_for_host("api.muse.ai", true, &lookup).is_none());
         // An unrelated host still uses the proxy.
-        assert!(proxy_url_for_host("hatch.metaaivm.com", &lookup).is_some());
+        assert!(proxy_url_for_host("hatch.metaaivm.com", true, &lookup).is_some());
+    }
+
+    #[test]
+    fn a_plain_http_proxy_does_not_capture_a_secure_dial() {
+        let lookup = lookup_from(&[("HTTP_PROXY", "http://10.0.0.1:3128")]);
+        assert!(proxy_url_for_host("vm.meta.ai", true, lookup).is_none());
+        // ...but a plain ws:// dial may use it.
+        let lookup = lookup_from(&[("HTTP_PROXY", "http://10.0.0.1:3128")]);
+        assert!(proxy_url_for_host("vm.meta.ai", false, lookup).is_some());
+    }
+
+    #[test]
+    fn all_proxy_covers_both_schemes() {
+        let lookup = lookup_from(&[("ALL_PROXY", "http://10.0.0.1:3128")]);
+        let secure = proxy_url_for_host("vm.meta.ai", true, &lookup).expect("proxy");
+        assert_eq!(secure.port(), Some(3128));
+        assert!(proxy_url_for_host("vm.meta.ai", false, &lookup).is_some());
     }
 
     #[test]
     fn no_proxy_star_excludes_everything() {
         let lookup = lookup_from(&[("HTTPS_PROXY", "http://10.0.0.1:3128"), ("NO_PROXY", "*")]);
-        assert!(proxy_url_for_host("vm.meta.ai", lookup).is_none());
+        assert!(proxy_url_for_host("vm.meta.ai", true, lookup).is_none());
     }
 
     /// Stand up a listener that answers the CONNECT verbatim, then report what
     /// it saw. Nothing here touches a network: the "proxy" is this process.
-    async fn fake_proxy(
-        status_line: &'static str,
-    ) -> (String, tokio::task::JoinHandle<String>) {
+    async fn fake_proxy(status_line: &'static str) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let handle = tokio::spawn(async move {
@@ -1622,6 +1701,9 @@ mod proxy_tests {
         // encoded rather than the wrong field being read.
         use base64::Engine as _;
         let expected = base64::engine::general_purpose::STANDARD.encode("user:secret");
-        assert!(seen.contains(&expected), "wrong credential encoding: {seen}");
+        assert!(
+            seen.contains(&expected),
+            "wrong credential encoding: {seen}"
+        );
     }
 }
