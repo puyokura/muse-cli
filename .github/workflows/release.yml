@@ -36,24 +36,29 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: muse-linux-x86_64
+            archive: muse-linux-x86_64.tar.gz
+            binary: muse
           - name: linux-aarch64
             os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            artifact: muse-linux-aarch64
+            archive: muse-linux-aarch64.tar.gz
+            binary: muse
             cross: true
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: muse-windows-x86_64.exe
+            archive: muse-windows-x86_64.zip
+            binary: muse.exe
           - name: macos-aarch64
             os: macos-latest
             target: aarch64-apple-darwin
-            artifact: muse-macos-aarch64
+            archive: muse-macos-aarch64.tar.gz
+            binary: muse
           - name: macos-x86_64
             os: macos-15-intel
             target: x86_64-apple-darwin
-            artifact: muse-macos-x86_64
+            archive: muse-macos-x86_64.tar.gz
+            binary: muse
     steps:
       - uses: actions/checkout@v4
 
@@ -82,16 +87,20 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Rename the binary
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
-          src="target/${{ matrix.target }}/release/muse"
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            src="${src}.exe"
-          fi
-          cp "$src" "${{ matrix.artifact }}"
-          ls -l "${{ matrix.artifact }}"
+          mkdir -p dist/pkg
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" dist/pkg/
+          cp README.md LICENSE CHANGELOG.md dist/pkg/
+          cd dist/pkg
+          case "${{ matrix.archive }}" in
+            *.zip) 7z a "../${{ matrix.archive }}" . ;;
+            *) tar -czf "../${{ matrix.archive }}" . ;;
+          esac
+          cd ../..
+          ls -l "dist/${{ matrix.archive }}"
 
       # The binary must run somewhere to be called usable. Linux runners can
       # execute the x86_64 build; the aarch64 one is checked structurally only.
@@ -100,14 +109,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "./${{ matrix.artifact }}" version
-          "./${{ matrix.artifact }}" help > /dev/null
+          BIN="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          "$BIN" version
+          "$BIN" help > /dev/null
           echo "version and help both answered"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
           if-no-files-found: error
 
   publish:
@@ -132,28 +142,22 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # The three sections the project requires are generated from the tag and
-      # the built targets, so a section cannot be left out by forgetting to
-      # paste it.
+      # The body is the tag's own CHANGELOG section, not a re-announcement of
+      # everything that shipped before it. A section that is missing falls back
+      # to the whole file rather than to an empty body.
       - name: Release notes
         run: |
           set -euo pipefail
           tag="${{ steps.tag.outputs.tag }}"
-          binary_lines="$(cd dist && ls -1 | sed 's/^/- /')"
-          {
-            echo "## 変更点"
-            echo ""
-            echo "- $tag のビルド成果物を添付"
-            echo ""
-            echo "## 新機能"
-            echo ""
-            echo "$binary_lines"
-            echo ""
-            echo "## 注意点"
-            echo ""
-            echo "- テストはホスト側ターゲットでのみ実行している。クロスビルドしたバイナリはビルド成功までを確認済み"
-            echo "- 利用には Muse アカウントでのログインが必要（\`muse login\`）"
-          } > notes.md
+          version="${tag#v}"
+          awk -v want="## ${version}" '
+            index($0, want) == 1 { on = 1 }
+            on && /^## / && index($0, want) != 1 { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            cp CHANGELOG.md notes.md
+          fi
           cat notes.md
 
       - name: Create or update the release
