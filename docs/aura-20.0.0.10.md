@@ -1,7 +1,18 @@
-# Aura 20.0.0.10.143 — what changed for this client
+# Aura 20.x (10.143, 12.143) — what changed for this client
 
-Artifact: `Muse from Meta_v20.0.0.10.143_apkpure.com.apk` (baseline: `19.0.0.18.147`)
+Artifact: `Muse from Meta_v20.0.0.12.143_apkpure.com.apk` (baseline: `19.0.0.18.147`)
 取得: `apk-dl get com.facebook.aura`（APKPure 経由、2026-12-13）
+
+20.x は 10.143 と 12.143 の2本を確認した。10.143 から 12.143 への差分は次だけ。
+
+- versionName `20.0.0.10.143` -> `20.0.0.12.143`、versionCode `1062501698` -> `1062501718`
+- マニフェストは権限・activity・service・receiver・provider のいずれも増減なし
+- 経路 literal 86 -> 86、追加も削除もなし
+- `delta.*` 24 種、増減なし
+- ヘッダとプロトコル定数、変化なし
+- dex 全体の文字列差は 3 減・2 増で、実体は版数文字列と Telugu ロケール文言、`profile_unsupported` の削除だけ
+
+12.143 は 10.143 の再ビルドに近く、クライアント側の対応は 10.143 と同じく不要。
 
 ## Changed
 
