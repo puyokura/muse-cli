@@ -30,10 +30,9 @@ chat, goals, and the file API. Chat replies are not returned by the submit call,
 muse_ask and muse_relay poll history until the turn finishes.
 
 Files: /fs/* is confined to the VM workspace and rejects absolute paths and traversal. \
-Paths are workspace-relative: pass 'AGENTS.md', not '/workspace/AGENTS.md'. For \
-/etc, /proc, /var use muse_sys or muse_exec, which run through the agent inside the VM \
-and report transport=agent-shell. Their cost is one agent turn each, so prefer the \
-direct file API when the target is inside the workspace.
+Paths are workspace-relative: pass 'AGENTS.md', not '/workspace/AGENTS.md'. \
+The file API is the only file path this server exposes: anything outside the workspace, \
+including /etc and /var, has to be asked of the agent through muse_ask.
 
 Sub-chats: thread ids are derived from the name, so the same name always resumes the \
 same conversation. An unknown name is not created implicitly.
@@ -128,7 +127,7 @@ impl Server {
             "tools/list" => Some(Ok(json!({ "tools": crate::tools::definitions() }))),
             "tools/call" => {
                 // A tool turn can outlive any sensible client timeout: a relay
-                // waits for the assistant, muse_exec waits for an agent turn.
+                // waits for the assistant, muse_ask waits for an agent turn.
                 // Running it on this loop meant one hung call blocked every
                 // later call until the client gave up, so callers saw a
                 // timeout on tools that were never even started. Run it off

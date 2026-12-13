@@ -17,7 +17,6 @@ mod noise;
 mod quota;
 mod relay;
 mod slash;
-mod sysfs;
 mod thread;
 mod tools;
 mod transport;
@@ -33,7 +32,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_REPLY_TIMEOUT: u64 = 180;
-const DEFAULT_EXEC_TIMEOUT: u64 = 240;
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -111,8 +109,6 @@ async fn run() -> Result<()> {
         "relay" => cmd_relay(&client, &args).await,
         "history" => cmd_history(&client, &args).await,
         "cancel" => cmd_cancel(&client, &args).await,
-        "exec" | "run" => cmd_exec(&client, &args).await,
-        "sys" => cmd_sys(&client, &args).await,
         "fs" => cmd_fs(&client, &args).await,
         "goals" => cmd_goals(&client, &args).await,
         "settings" => cmd_settings(&client, &args).await,
@@ -156,8 +152,6 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         ],
         "history" => &["limit", "follow", "interval", "until-idle", "count", "json"],
         "cancel" => &[],
-        "exec" | "run" => &["timeout"],
-        "sys" => &["timeout", "save", "out"],
         "fs" => &[
             "recursive", "confirm", "offset", "len", "base64", "ext", "preset",
         ],
@@ -228,11 +222,6 @@ CHAT
   muse thread <action> <name>        rename|pin|unpin|archive|unarchive|delete
   muse history [--thread N] [--limit N]
   muse cancel <session-id>
-
-VM ACCESS (runs through the agent, not a file API)
-  muse exec \"<command>\" [--thread N] [--timeout S]
-  muse sys cat|ls|find <path> [--thread N]
-  muse sys raw \"<command>\" [--thread N]
 
 WORKSPACE FILES (direct gateway file API)
   muse fs ls [path]             muse fs stat <path>
@@ -308,14 +297,6 @@ fn reply_timeout(args: &Args) -> Result<Duration> {
         args.flag_u64("timeout")?
             .unwrap_or(DEFAULT_REPLY_TIMEOUT)
             .max(5),
-    ))
-}
-
-fn exec_timeout(args: &Args) -> Result<Duration> {
-    Ok(Duration::from_secs(
-        args.flag_u64("timeout")?
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT)
-            .max(10),
     ))
 }
 
@@ -480,7 +461,7 @@ async fn cmd_threads(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                             if let Some(map) = entry.as_object_mut() {
                                 map.insert(
                                     "derived_name".to_string(),
-                                    json!(sysfs::clean_title(name)),
+                                    json!(thread::clean_title(name)),
                                 );
                             }
                         }
@@ -1098,87 +1079,6 @@ async fn cmd_cancel(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             .ok_or_else(|| anyhow!("muse cancel needs a session id or --thread NAME"))?,
     };
     println!("{}", cli::render(&client.cancel_stream(&session_id).await?));
-    Ok(())
-}
-
-async fn cmd_exec(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
-    let command = args
-        .rest_joined(1)
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| anyhow!("muse exec needs a command"))?;
-    let (session_id, name) = resolve_thread(client, args).await?;
-    if name.is_none() {
-        eprintln!(
-            "note: running in the primary chat; pass --thread <name> to keep experiments out of it"
-        );
-    }
-    let result = sysfs::exec(
-        client,
-        &command,
-        session_id.as_deref(),
-        name.as_deref(),
-        exec_timeout(args)?,
-    )
-    .await?;
-    println!("{}", cli::render(&result.to_json()));
-    Ok(())
-}
-
-
-async fn cmd_sys(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
-    let verb_raw = args.positional(1, "cat|ls|find|raw")?;
-    let target = args
-        .rest_joined(2)
-        .ok_or_else(|| anyhow!("muse sys {verb_raw} needs a path or command"))?;
-    let verb = sysfs::Verb::parse(&verb_raw)?;
-    let (session_id, name) = resolve_thread(client, args).await?;
-    if name.is_none() {
-        eprintln!(
-            "note: running in the primary chat; pass --thread <name> to keep experiments out of it"
-        );
-    }
-    let result = sysfs::run_verb(
-        client,
-        verb,
-        &target,
-        session_id.as_deref(),
-        name.as_deref(),
-        exec_timeout(args)?,
-    )
-    .await?;
-
-    if let Some(remote) = args.flag("save") {
-        // Stage inside the workspace, then pull through the fast file API.
-        sysfs::stage_for_download(
-            client,
-            &target,
-            Some(remote),
-            session_id.as_deref(),
-            name.as_deref(),
-            exec_timeout(args)?,
-        )
-        .await?;
-        let bytes = client.fs_download(remote).await?;
-        let local = args
-            .flag("out")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(remote.rsplit('/').next().unwrap_or("output.bin")));
-        std::fs::write(&local, &bytes)
-            .map_err(|err| anyhow!("cannot write {}: {err}", local.display()))?;
-        println!(
-            "{}",
-            cli::render(&json!({
-                "transport": sysfs::TRANSPORT,
-                "staged_at": remote,
-                "local_path": local.display().to_string(),
-                "bytes": bytes.len(),
-                "command_output": result.output,
-            }))
-        );
-        return Ok(());
-    }
-
-    println!("{}", cli::render(&result.to_json()));
     Ok(())
 }
 

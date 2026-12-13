@@ -475,35 +475,6 @@ pub fn definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "muse_exec",
-            "description": "Run a shell command inside the Muse VM through the agent. Returns fenced stdout/stderr plus exit code. This is agent-mediated (root shell), not a direct file API; every result carries transport=agent-shell.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Shell command to run" },
-                    "thread": { "type": "string", "description": "Run inside this named sub-chat" },
-                    "timeout_sec": { "type": "integer", "description": "Default 240" }
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "muse_sys",
-            "description": "Read system paths (cat/ls/find) or run a raw command inside the VM through the agent. The gateway file API rejects absolute paths, so this is the only route to /etc, /proc, /var and friends.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "verb": { "type": "string", "enum": ["cat", "ls", "find", "raw"] },
-                    "target": { "type": "string", "description": "Path for cat/ls/find, command for raw" },
-                    "thread": { "type": "string", "description": "Run inside this named sub-chat" },
-                    "timeout_sec": { "type": "integer" }
-                },
-                "required": ["verb", "target"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
             "name": "muse_settings",
             "description": "Read or change agent settings. action=read returns eight sections: model, identity, tab_order, product_improvements, voice_active, chat_themes, onboarding_tasks, onboarding_variants. The gateway has no permissions endpoint, so permissions cannot be read or set here. set_tab_order and set_voice are the only writable actions.",
             "inputSchema": {
@@ -1469,63 +1440,6 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     Ok(pretty(client.raw_rpc("POST", path, Some(body)).await?))
                 }
             }
-        }
-        "muse_exec" => {
-            let command = required_str(&args, "command")?;
-            let thread_name = args.get("thread").and_then(Value::as_str);
-            let session_id = match thread_name {
-                None => None,
-                Some(name) => {
-                    let resolved = crate::thread::resolve(client, Some(name)).await?;
-                    if !resolved.exists {
-                        return Err(crate::thread::missing_error(name));
-                    }
-                    resolved.session_id
-                }
-            };
-            let timeout = args
-                .get("timeout_sec")
-                .and_then(Value::as_u64)
-                .unwrap_or(240);
-            let result = crate::sysfs::exec(
-                client,
-                &command,
-                session_id.as_deref(),
-                thread_name,
-                std::time::Duration::from_secs(timeout.max(10)),
-            )
-            .await?;
-            Ok(pretty(result.to_json()))
-        }
-        "muse_sys" => {
-            let verb_raw = required_str(&args, "verb")?;
-            let target = required_str(&args, "target")?;
-            let verb = crate::sysfs::Verb::parse(&verb_raw)?;
-            let thread_name = args.get("thread").and_then(Value::as_str);
-            let session_id = match thread_name {
-                None => None,
-                Some(name) => {
-                    let resolved = crate::thread::resolve(client, Some(name)).await?;
-                    if !resolved.exists {
-                        return Err(crate::thread::missing_error(name));
-                    }
-                    resolved.session_id
-                }
-            };
-            let timeout = args
-                .get("timeout_sec")
-                .and_then(Value::as_u64)
-                .unwrap_or(240);
-            let result = crate::sysfs::run_verb(
-                client,
-                verb,
-                &target,
-                session_id.as_deref(),
-                thread_name,
-                std::time::Duration::from_secs(timeout.max(10)),
-            )
-            .await?;
-            Ok(pretty(result.to_json()))
         }
         other => Err(anyhow!("unknown tool: {other}")),
     }

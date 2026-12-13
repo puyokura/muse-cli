@@ -281,28 +281,12 @@ muse thread delete mcp-lab --confirm
 `matched route missing from endpoint ACL`。SSH operator はエンドースメント発行までは通るが
 `<vm-id>.metaaivm.com` にAレコードが無く到達できない。
 
-一方、エージェントは VM 内で **root のシェル** を持つ。実測で `id` は `uid=0(root)`、
-`cat /etc/os-release` は実データ（Ubuntu 24.04.5 LTS / IMAGE_ID=hatch-image）を返した。
-そこでシステムファイルはこの経路で読む。
+`muse chat` はエージェントに依頼する経路で、VM のシェルもそこから使える。
+ただしこれは直接の API ではなく、プロンプトを送って返答を受け取るだけなので、
+CLI はそれを `exec` や `sys` のようなコマンドに仕立てていない。
 
-```
-muse exec "id; cat /etc/hostname" --thread mcp-lab
-muse sys cat /etc/os-release --thread mcp-lab
-muse sys ls /etc/ssh --thread mcp-lab
-muse sys find /var/log --thread mcp-lab
-muse sys raw "df -h" --thread mcp-lab
-```
-
-結果は必ず次の注記付きで返る。直接のファイル読み取りではないことを利用者が誤認しないようにする。
-
-```json
-{
-  "transport": "agent-shell",
-  "note": "executed by the Muse agent inside its VM (root shell); not a direct file API read"
-}
-```
-
-`--thread` を省くとメインチャットで実行し、その旨を stderr に出す。
+シェルでしか取れないものは、`muse chat` でエージェントに頼む。
+ワークスペース内のファイルは下の `/fs/*` 経路が直接叩けるので、そちらを使う。
 
 ## ワークスペースのファイル（直接API）
 
@@ -475,7 +459,7 @@ MCP では `muse_approvals` ツールが同じことをする（action=list/show
 ## 遅いツールが他の呼び出しを止めない
 
 MCP のツール呼び出しは1本の読み取りループから切り離して実行する。以前は要求を順番に
-処理していたため、`muse_relay` や `muse_exec` のような長いターンが1つ走るだけで、
+処理していたため、`muse_relay` のような長いターンが1つ走るだけで、
 後ろに並んだ `muse_ping` も `muse_status` も**開始されないまま**クライアントの
 タイムアウトに達した。呼び出し側には「そのツールが遅い」と「まだ動いていない」の区別が
 付かないため、全ツールが死んでいるように見えた。
@@ -483,7 +467,7 @@ MCP のツール呼び出しは1本の読み取りループから切り離して
 現在は `tools/call` をタスクとして起動し、応答は id で対応付けて書き出す。書き込みは
 1つのミューテックスで直列化するので、1つの JSON-RPC メッセージが行の途中で混ざることはない。
 
-実測（`sleep 6` の `muse_exec` の後ろに `muse_ping` を並べた場合）:
+実測（遅いツール呼び出しの後ろに `muse_ping` を並べた場合）:
 
 | | 修正前 | 修正後 |
 |---|---|---|
@@ -547,7 +531,7 @@ MCP のツール呼び出しは1本の読み取りループから切り離して
 muse mcp
 ```
 
-stdio の JSON-RPC。ツールは 39 個。
+stdio の JSON-RPC。ツールは 37 個。
 
 | ツール | 内容 |
 |---|---|
@@ -555,7 +539,6 @@ stdio の JSON-RPC。ツールは 39 個。
 | `muse_ping` / `muse_model` | 疎通・モデル |
 | `muse_sessions` / `muse_history` / `muse_ask` / `muse_cancel` | 会話 |
 | `muse_threads` / `muse_thread` | サブチャットの一覧・作成・管理 |
-| `muse_exec` / `muse_sys` | VM 内シェル（エージェント経由） |
 | `muse_fs_list` / `muse_fs_stat` / `muse_fs_read` / `muse_fs_write` / `muse_fs_upload` / `muse_fs_delete` / `muse_fs_rename` | ワークスペース |
 | `muse_fs_search` / `muse_fs_library` / `muse_fs_mkdir` / `muse_fs_download` / `muse_fs_put` / `muse_raw` | 検索・ライブラリ・ディレクトリ・転送・バイナリ保存 |
 | `muse_goals` / `muse_session_action` / `muse_settings` | ゴール・セッション・設定 |

@@ -132,12 +132,21 @@ pub struct ResolvedThread {
     pub row: Option<ThreadSummary>,
 }
 
+/// Strip the `[name]` decoration added to thread titles.
+pub fn clean_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
 impl ResolvedThread {
     /// Human label for this target: the server title when known, the raw id
     /// otherwise, and `primary` when no name was given.
     pub fn label(&self) -> String {
         if let Some(row) = &self.row {
-            return crate::sysfs::clean_title(&row.title);
+            return clean_title(&row.title);
         }
         match &self.session_id {
             Some(id) => id[..id.len().min(8)].to_string(),
