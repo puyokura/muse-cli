@@ -1100,6 +1100,8 @@ pub(crate) mod tests {
     /// The session whose new message is a reply that history first holds
     /// unfinished.
     pub(crate) const STREAMING_SESSION: &str = "streaming";
+    /// The session whose history reads fail after the baseline.
+    pub(crate) const FAILING_HISTORY_SESSION: &str = "failing-history";
 
     pub(crate) struct FakeGateway {
         pub(crate) url: String,
@@ -1176,6 +1178,7 @@ pub(crate) mod tests {
         let (mut send, mut receive) = responder.split();
         let mut reassembler = Reassembler::new();
         let mut answered = 0i64;
+        let mut history_reads = 0usize;
         let mut subscriber: Option<i64> = None;
         let mut dropped = false;
         let mut history = vec![serde_json::json!({ "event_name": "message.user", "seq": 1 })];
@@ -1284,8 +1287,13 @@ pub(crate) mod tests {
                 "/chat/subscribe" if refuses => (403, b"no subscription".to_vec(), true),
                 "/chat/subscribe" => (200, Vec::new(), false),
                 _ if path.starts_with("/chat/history") => {
-                    let body = serde_json::json!({ "chat_events": history });
-                    (200, body.to_string().into_bytes(), true)
+                    history_reads += 1;
+                    if path.contains(FAILING_HISTORY_SESSION) && history_reads > 1 {
+                        (500, b"history unavailable".to_vec(), true)
+                    } else {
+                        let body = serde_json::json!({ "chat_events": history });
+                        (200, body.to_string().into_bytes(), true)
+                    }
                 }
                 _ => (200, br#"{"ok":true,"result":{"pong":true}}"#.to_vec(), true),
             };
@@ -1830,8 +1838,10 @@ pub(crate) mod tests {
                 serde_json::json!({ "session_id": REFUSED_SESSION }),
             )
             .await;
-        let text = refused.err().expect("refusal").to_string();
+        let err = refused.err().expect("refusal");
+        let text = err.to_string();
         assert!(text.contains("403"), "{text}");
+        assert_eq!(exit::classify(&err), exit::Kind::Api);
     }
 
     // Other requests share the socket, and silence is all an idle conversation
