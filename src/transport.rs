@@ -513,7 +513,14 @@ impl HatchConnection {
         let envelope = encode_service_request(service, &service_frame);
 
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.streams.lock().await.insert(stream_id, sender);
+        {
+            let mut streams = self.streams.lock().await;
+            // A dropped `Subscription` cannot await this lock to remove its own
+            // entry, so the next stream sweeps out entries nobody reads. Without
+            // this, each resubscription would leave one behind.
+            streams.retain(|_, sender| !sender.is_closed());
+            streams.insert(stream_id, sender);
+        }
         // The closure can land between the check above and this insert. `close`
         // drains the map, so a stream registered afterwards would never be told
         // and its caller would wait out the timeout on a verdict already known.
@@ -704,41 +711,14 @@ impl HatchConnection {
                     break;
                 }
                 Incoming::Frame(frame) => {
-                    let ended;
-                    match frame.payload {
-                        FramePayload::Reset { code, reason } => {
+                    let ended = match append_frame(&mut buffer, frame.payload) {
+                        Ok(ended) => ended,
+                        Err(err) => {
                             self.streams.lock().await.remove(&stream_id);
-                            return Err(exit::network(format!(
-                                "Hatch stream reset (code {code}): {reason}"
-                            )));
+                            return Err(err);
                         }
-                        FramePayload::Response(response) => {
-                            if response.status >= 400 {
-                                self.streams.lock().await.remove(&stream_id);
-                                return Err(exit::http_status(
-                                    response.status,
-                                    format!(
-                                        "Hatch stream returned HTTP {}: {}",
-                                        response.status,
-                                        truncate(&String::from_utf8_lossy(&response.body), 400)
-                                    ),
-                                ));
-                            }
-                            buffer.extend_from_slice(&response.body);
-                            ended = response.end_body;
-                        }
-                        FramePayload::BodyChunk { data, end_body } => {
-                            buffer.extend_from_slice(&data);
-                            ended = end_body;
-                        }
-                    }
-                    while let Some(index) = buffer.iter().position(|b| *b == b'\n') {
-                        let line: Vec<u8> = buffer.drain(..=index).collect();
-                        let text = String::from_utf8_lossy(&line);
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                            events.push(value);
-                        }
-                    }
+                    };
+                    events.extend(std::iter::from_fn(|| take_record(&mut buffer)));
                     if ended || events.len() >= max_events {
                         break;
                     }
@@ -754,6 +734,25 @@ impl HatchConnection {
         }
         self.streams.lock().await.remove(&stream_id);
         Ok(events)
+    }
+
+    /// POST a streaming endpoint that stays open, and read it record by record.
+    ///
+    /// Returns once the gateway has accepted the request, so a refusal is an
+    /// error here and not on the first record. Unlike `stream_events`, silence is
+    /// normal: it neither ends the subscription nor closes the shared connection.
+    /// A caller that cannot wait forever for the answer has to bound this call.
+    pub async fn subscribe(&self, path: &str, params: serde_json::Value) -> Result<Subscription> {
+        let (path, body, json_body) = encode_request("POST", path, Some(params))?;
+        let (_, receiver) = self
+            .open_stream("POST", &path, body, json_body, SERVICE_DAEMON, &[])
+            .await?;
+        let mut subscription = Subscription {
+            receiver,
+            buffer: Vec::new(),
+        };
+        subscription.receive().await?;
+        Ok(subscription)
     }
 
     /// Mark the connection dead and release every waiting stream.
@@ -826,6 +825,87 @@ impl HatchConnection {
     pub async fn closed_reason(&self) -> Option<String> {
         self.closed.lock().await.clone()
     }
+}
+
+/// An open streaming response, read one record at a time.
+pub struct Subscription {
+    receiver: mpsc::UnboundedReceiver<Incoming>,
+    /// Bytes of the body that are not yet a complete line.
+    buffer: Vec<u8>,
+}
+
+impl Subscription {
+    /// Wait for the next JSON record, however long the stream stays silent.
+    ///
+    /// The end of the stream is an error, whatever ended it. Dropping the future
+    /// before it completes loses nothing: a partial line stays in `buffer`.
+    pub async fn next(&mut self) -> Result<serde_json::Value> {
+        loop {
+            if let Some(record) = take_record(&mut self.buffer) {
+                return Ok(record);
+            }
+            self.receive().await?;
+        }
+    }
+
+    /// Move one frame into `buffer`.
+    async fn receive(&mut self) -> Result<()> {
+        let ended = match self.receiver.recv().await {
+            Some(Incoming::Frame(frame)) => append_frame(&mut self.buffer, frame.payload),
+            Some(Incoming::Closed(reason)) => Err(exit::network(format!(
+                "Hatch connection closed during the subscription: {}",
+                reason.unwrap_or_else(|| "unknown".to_string())
+            ))),
+            None => Err(exit::network("the gateway ended the subscription")),
+        };
+        if !matches!(ended, Ok(false)) {
+            // No frame follows the end. Closing the channel makes the next call
+            // report that instead of waiting forever.
+            self.receiver.close();
+        }
+        ended.map(|_| ())
+    }
+}
+
+/// Append one frame of a streaming response to `buffer`, and return whether it
+/// was the last one. A refusal or a reset is an error.
+fn append_frame(buffer: &mut Vec<u8>, payload: FramePayload) -> Result<bool> {
+    match payload {
+        FramePayload::Reset { code, reason } => Err(exit::network(format!(
+            "Hatch stream reset (code {code}): {reason}"
+        ))),
+        FramePayload::Response(response) => {
+            if response.status >= 400 {
+                return Err(exit::http_status(
+                    response.status,
+                    format!(
+                        "Hatch stream returned HTTP {}: {}",
+                        response.status,
+                        truncate(&String::from_utf8_lossy(&response.body), 400)
+                    ),
+                ));
+            }
+            buffer.extend_from_slice(&response.body);
+            Ok(response.end_body)
+        }
+        FramePayload::BodyChunk { data, end_body } => {
+            buffer.extend_from_slice(&data);
+            Ok(end_body)
+        }
+    }
+}
+
+/// Take the next complete line that is JSON out of `buffer`, dropping the lines
+/// before it that are not.
+fn take_record(buffer: &mut Vec<u8>) -> Option<serde_json::Value> {
+    while let Some(index) = buffer.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = buffer.drain(..=index).collect();
+        let text = String::from_utf8_lossy(&line);
+        if let Ok(value) = serde_json::from_str(text.trim()) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn encode_request(
@@ -932,9 +1012,10 @@ pub(crate) fn merge_headers(json_body: bool, locale: &str, extra: &[Header]) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wire::fields;
+    use std::collections::VecDeque;
 
     fn relay_headers_wire() -> Vec<Header> {
         vec![
@@ -1010,15 +1091,24 @@ mod tests {
     /// covers the framing and the reader/writer tasks rather than a mock shape.
     /// The one route the fake gateway never answers on a live socket.
     const SLOW_ROUTE: &str = "/api/always-slow";
+    /// The session whose subscriptions the fake gateway refuses.
+    pub(crate) const REFUSED_SESSION: &str = "refused";
+    /// The session whose first subscription the fake gateway ends at once.
+    pub(crate) const DROPPED_SESSION: &str = "dropped";
+    /// The session whose subscriptions the fake gateway never answers.
+    pub(crate) const STALLED_SESSION: &str = "stalled";
+    /// The session whose new message is a reply that history first holds
+    /// unfinished.
+    pub(crate) const STREAMING_SESSION: &str = "streaming";
 
-    struct FakeGateway {
-        url: String,
+    pub(crate) struct FakeGateway {
+        pub(crate) url: String,
         accepted: Arc<AtomicI64>,
         errors: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeGateway {
-        async fn start(answer: bool) -> Self {
+        pub(crate) async fn start(answer: bool) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind");
@@ -1086,8 +1176,46 @@ mod tests {
         let (mut send, mut receive) = responder.split();
         let mut reassembler = Reassembler::new();
         let mut answered = 0i64;
+        let mut subscriber: Option<i64> = None;
+        let mut dropped = false;
+        let mut history = vec![serde_json::json!({ "event_name": "message.user", "seq": 1 })];
+        // What reaches `history`, and when. Set by the first subscription that is
+        // not dropped.
+        let mut arrivals: Option<VecDeque<(tokio::time::Instant, serde_json::Value)>> = None;
 
-        while let Some(Ok(message)) = socket.next().await {
+        loop {
+            let next = arrivals.as_ref().and_then(|queue| queue.front()).cloned();
+            let arrival = async {
+                match next {
+                    Some((at, event)) => {
+                        tokio::time::sleep_until(at).await;
+                        event
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let message = tokio::select! {
+                message = socket.next() => message,
+                event = arrival => {
+                    arrivals.as_mut().and_then(VecDeque::pop_front);
+                    history.retain(|old| old["seq"] != event["seq"]);
+                    history.push(event);
+                    // Only the first arrival is announced, as when history lags
+                    // behind the notification.
+                    if let Some(stream_id) = subscriber.take() {
+                        let frame = crate::wire::encode_service_frame_chunk(
+                            stream_id,
+                            b"{\"event\":\"message.user\"}\n",
+                            false,
+                        );
+                        send_frame(&mut socket, &mut send, &frame).await?;
+                    }
+                    continue;
+                }
+            };
+            let Some(Ok(message)) = message else {
+                break;
+            };
             let Message::Binary(data) = message else {
                 continue;
             };
@@ -1107,24 +1235,29 @@ mod tests {
             }
             let service_frame = service_frame
                 .ok_or_else(|| anyhow!("fake gateway: request envelope carried no payload"))?;
-            // Only the stream id is needed: this gateway answers every route the
-            // same way, which is enough to tell "the call completed" from "the
-            // wire went quiet".
             let mut stream_id = 0i64;
             let mut request_path: Option<String> = None;
+            let mut request_body = String::new();
             let mut nested: Option<Vec<u8>> = None;
             for (field, value) in crate::wire::fields(&service_frame).map_err(anyhow::Error::msg)? {
                 match (field, value) {
                     (1, crate::wire::Field::Varint(raw)) => stream_id = raw as i64,
-                    // ApplicationRequest is field 2; its own field 2 is the path.
+                    // ApplicationRequest is field 2; its own field 2 is the path,
+                    // and field 4 the body.
                     (2, crate::wire::Field::Bytes(raw)) => nested = Some(raw.to_vec()),
                     _ => {}
                 }
             }
             if let Some(nested) = nested {
                 for (field, value) in crate::wire::fields(&nested).map_err(anyhow::Error::msg)? {
-                    if let (2, crate::wire::Field::Bytes(raw)) = (field, value) {
-                        request_path = Some(String::from_utf8_lossy(raw).into_owned());
+                    match (field, value) {
+                        (2, crate::wire::Field::Bytes(raw)) => {
+                            request_path = Some(String::from_utf8_lossy(raw).into_owned())
+                        }
+                        (4, crate::wire::Field::Bytes(raw)) => {
+                            request_body = String::from_utf8_lossy(raw).into_owned()
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1137,20 +1270,76 @@ mod tests {
             if request_path.as_deref() == Some(SLOW_ROUTE) {
                 continue;
             }
+            let path = request_path.as_deref().unwrap_or_default();
+            let subscribes = path == "/chat/subscribe";
+            let refuses = subscribes && request_body.contains(REFUSED_SESSION);
+            let drops = subscribes && request_body.contains(DROPPED_SESSION) && !dropped;
+            if subscribes && !drops {
+                arrivals.get_or_insert_with(|| new_message(&request_body));
+            }
+            if subscribes && request_body.contains(STALLED_SESSION) {
+                continue;
+            }
+            let (status, body, end_body) = match path {
+                "/chat/subscribe" if refuses => (403, b"no subscription".to_vec(), true),
+                "/chat/subscribe" => (200, Vec::new(), false),
+                _ if path.starts_with("/chat/history") => {
+                    let body = serde_json::json!({ "chat_events": history });
+                    (200, body.to_string().into_bytes(), true)
+                }
+                _ => (200, br#"{"ok":true,"result":{"pong":true}}"#.to_vec(), true),
+            };
             let response = crate::wire::ApplicationResponse {
-                status: 200,
+                status,
                 headers: Vec::new(),
-                body: br#"{"ok":true,"result":{"pong":true}}"#.to_vec(),
-                end_body: true,
+                body,
+                end_body,
             };
             let frame = crate::wire::encode_service_frame_response(stream_id, &response);
-            let envelope = crate::wire::encode_service_response(&frame);
-            for chunk in split_noise_payload(&envelope).map_err(anyhow::Error::msg)? {
-                socket.send(Message::Binary(send.seal(b"", &chunk))).await?;
-            }
+            send_frame(&mut socket, &mut send, &frame).await?;
             answered += 1;
+            if !subscribes || refuses {
+                continue;
+            }
+            // The second record is split across two frames.
+            for (data, end_body) in [
+                (&b"{\"event\":\"res\"}\n{\"event\":\"agent"[..], false),
+                (&b".status\"}\n"[..], drops),
+            ] {
+                let frame = crate::wire::encode_service_frame_chunk(stream_id, data, end_body);
+                send_frame(&mut socket, &mut send, &frame).await?;
+            }
+            dropped |= drops;
+            subscriber = (!drops).then_some(stream_id);
         }
         let _ = answered;
+        Ok(())
+    }
+
+    /// The new message of a session: its versions in history, and when each
+    /// replaces the one before.
+    fn new_message(request_body: &str) -> VecDeque<(tokio::time::Instant, serde_json::Value)> {
+        let after = |ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+        if !request_body.contains(STREAMING_SESSION) {
+            let event = serde_json::json!({ "event_name": "message.user", "seq": 2 });
+            return VecDeque::from([(after(300), event)]);
+        }
+        let reply = |status: &str| serde_json::json!({ "event_name": "message.assistant", "seq": 2, "status": status });
+        VecDeque::from([
+            (after(300), reply("streaming")),
+            (after(1800), reply("completed")),
+        ])
+    }
+
+    async fn send_frame(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        send: &mut CipherState,
+        frame: &[u8],
+    ) -> Result<()> {
+        let envelope = crate::wire::encode_service_response(frame);
+        for chunk in split_noise_payload(&envelope).map_err(anyhow::Error::msg)? {
+            socket.send(Message::Binary(send.seal(b"", &chunk))).await?;
+        }
         Ok(())
     }
 
@@ -1573,6 +1762,142 @@ mod tests {
         let decoded = fields(&encoded).expect("parse");
         let header_count = decoded.iter().filter(|(field, _)| *field == 3).count();
         assert_eq!(header_count, expected);
+    }
+
+    /// Open a subscription on a live fake gateway.
+    async fn subscribed(gateway: &FakeGateway) -> (HatchConnection, Subscription) {
+        let connection = HatchConnection::connect(&gateway.url, "en")
+            .await
+            .expect("dial");
+        let subscription = connection
+            .subscribe("/chat/subscribe", serde_json::json!({}))
+            .await
+            .expect("subscription");
+        (connection, subscription)
+    }
+
+    /// A subscription, and a function that feeds it chunks of the body, for the
+    /// cases that depend on frame timing. Dropping the function ends the stream.
+    pub(crate) fn hand_fed() -> (impl Fn(&str, bool), Subscription) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let feed = move |data: &str, end_body: bool| {
+            let payload = FramePayload::BodyChunk {
+                data: data.as_bytes().to_vec(),
+                end_body,
+            };
+            sender
+                .send(Incoming::Frame(crate::wire::ServiceFrame {
+                    stream_id: 1,
+                    payload,
+                }))
+                .expect("an open subscription");
+        };
+        let subscription = Subscription {
+            receiver,
+            buffer: Vec::new(),
+        };
+        (feed, subscription)
+    }
+
+    /// The next record, bounded so that a lost one fails instead of hanging.
+    async fn next_soon(subscription: &mut Subscription) -> Result<serde_json::Value> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), subscription.next())
+            .await
+            .expect("a record or an error in time")
+    }
+
+    // The gateway never ends this stream, so waiting for the end of the body
+    // would hang. The second record also arrives split across two frames.
+    #[tokio::test]
+    async fn a_subscription_yields_records_while_the_stream_is_open() {
+        let gateway = FakeGateway::start(true).await;
+        let (_connection, mut subscription) = subscribed(&gateway).await;
+        let first = next_soon(&mut subscription).await.expect("first record");
+        assert_eq!(first["event"], "res");
+        let second = next_soon(&mut subscription).await.expect("second record");
+        assert_eq!(second["event"], "agent.status");
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_is_an_error() {
+        let gateway = FakeGateway::start(true).await;
+        let connection = HatchConnection::connect(&gateway.url, "en")
+            .await
+            .expect("dial");
+        let refused = connection
+            .subscribe(
+                "/chat/subscribe",
+                serde_json::json!({ "session_id": REFUSED_SESSION }),
+            )
+            .await;
+        let text = refused.err().expect("refusal").to_string();
+        assert!(text.contains("403"), "{text}");
+    }
+
+    // Other requests share the socket, and silence is all an idle conversation
+    // sends.
+    #[tokio::test]
+    async fn a_silent_subscription_keeps_the_connection() {
+        let connection = HatchConnection::detached();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            connection.subscribe("/chat/subscribe", serde_json::json!({})),
+        )
+        .await;
+        assert!(waited.is_err(), "nothing answers a detached connection");
+        assert!(connection.closed_reason().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_read_keeps_the_partial_record() {
+        let (feed, mut subscription) = hand_fed();
+        feed("{\"seq\":", false);
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), subscription.next()).await;
+        assert!(cancelled.is_err(), "half a line is not a record");
+        feed("7}\n", false);
+        let record = next_soon(&mut subscription).await.expect("record");
+        assert_eq!(record["seq"], 7);
+    }
+
+    // `feed` stays alive, as it does in the stream map, so only the frame can
+    // tell that nothing more will come.
+    #[tokio::test]
+    async fn the_end_of_the_body_is_an_error_after_the_last_record() {
+        let (feed, mut subscription) = hand_fed();
+        feed("{\"seq\":7}\n", true);
+        let record = next_soon(&mut subscription).await.expect("record");
+        assert_eq!(record["seq"], 7);
+        assert!(next_soon(&mut subscription).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_the_connection_ends_a_subscription() {
+        let gateway = FakeGateway::start(true).await;
+        let (connection, mut subscription) = subscribed(&gateway).await;
+        connection.close().await;
+        // The records sent before the close are still delivered.
+        while next_soon(&mut subscription).await.is_ok() {}
+        // The end stays an error on every later call.
+        assert!(next_soon(&mut subscription).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_subscription_leaves_no_stream_behind() {
+        let gateway = FakeGateway::start(true).await;
+        let (connection, subscription) = subscribed(&gateway).await;
+        drop(subscription);
+        connection
+            .request(
+                "POST",
+                "/api/ping",
+                Some(serde_json::json!({})),
+                SERVICE_DAEMON,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .expect("ping");
+        assert!(connection.streams.lock().await.is_empty());
     }
 }
 

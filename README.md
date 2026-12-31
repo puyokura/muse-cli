@@ -397,15 +397,22 @@ cat prompt.txt | muse relay --stdin --muse-session <id> --dsh-session <id> --dsh
 
 ## 新着の追跡（`history --follow`）
 
-`/chat/subscribe` は購読としては存在するが、実測では応答が返るまで 60 秒以上かかった。
-そのため `--follow` は履歴ポーリングで実装している。既存の最終 `seq` を起点に、
-新しいイベントだけを JSON Lines で 1 行ずつ出力する。
+`/chat/subscribe` を購読し、新着の通知が届いたら履歴を読む。出力するのは履歴のイベントで、
+既存の最終 `seq` を起点に、新しいものだけを JSON Lines で 1 行ずつ出力する。
+
+購読の接続は、イベントが無い間は何も送ってこない。通知の取りこぼしと接続の切断に
+気付けるように、通知が無くても `--interval` 秒ごとに履歴を読む。購読できないときや
+途中で切れたときは stderr に1回知らせ、購読し直せるまで約 2 秒間隔で履歴を読む。
+
+生成中の返事は、完成してから出力する。完成したかどうかが `status` で分からない返事は、
+5 秒以上変わらなければ完成とみなす。`--until-idle` で止まるときに未完成の返事が残って
+いれば、出力していないことを stderr に知らせる。
 
 ```
 muse history --follow                     追跡開始（Ctrl+C まで）
 muse history --follow --until-idle 30     30秒無通信で自動終了
 muse history --follow --count 5           5件で終了
-muse history --follow --interval 5        ポーリング間隔（既定2秒）
+muse history --follow --interval 5        通知が無いときに履歴を読む間隔（既定10秒、最短1秒）
 muse history --follow --thread lab --until-idle 10
 ```
 

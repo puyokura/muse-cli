@@ -28,7 +28,9 @@ mod wire;
 use anyhow::{anyhow, bail, Context, Result};
 use cli::Args;
 use client::MuseClient;
+use futures_util::FutureExt;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1163,7 +1165,14 @@ fn relay_headers(args: &Args) -> Result<relay::RelayHeaders> {
 async fn cmd_history(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let (session_id, name) = resolve_thread(client, args).await?;
     if args.has("follow") {
-        return follow_history(client, session_id.as_deref(), name.as_deref(), args).await;
+        return follow_history(
+            client,
+            session_id.as_deref(),
+            name.as_deref(),
+            args,
+            &mut std::io::stdout(),
+        )
+        .await;
     }
     let limit = args.flag_u64("limit")?.unwrap_or(40) as u32;
     let history = client.history(session_id.as_deref(), limit).await?;
@@ -1178,58 +1187,133 @@ async fn cmd_history(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Poll history and print only events newer than the highest `seq` seen.
+/// The longest pause between history reads while no subscription is open.
+const UNSUBSCRIBED_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The shortest time between history reads while subscribed. A reply can send
+/// many events in a row, and each one may ask for a read.
+const MIN_READ_GAP: Duration = Duration::from_secs(1);
+
+/// The shortest time between two attempts to subscribe. An attempt can hold up
+/// the history reads until it times out, and an abandoned one is not cancelled
+/// on the gateway. Shorter in tests, which wait it out.
+const SUBSCRIBE_RETRY: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
+/// Print each new history event once, as JSON Lines, until interrupted, until
+/// `--count` events are out, or until `--until-idle` seconds pass without one.
 ///
-/// A subscription route exists (`/chat/subscribe`) but answers only after the
-/// turn settles (>60 s), so polling is what actually streams. `--follow` therefore
-/// means: emit each new event once, as JSON Lines, until interrupted or until
-/// `--until-idle` seconds pass with no activity.
+/// `/chat/subscribe` only tells when to read history. What is printed comes from
+/// history alone: a live event numbers its `seq` differently, and whether the
+/// stream replays what a disconnect missed is not measured. `--interval` is the
+/// longest time between two reads. It picks up what the stream did not announce,
+/// and it finds a dead socket, which looks like silence on the stream.
 async fn follow_history(
     client: &Arc<MuseClient>,
     session_id: Option<&str>,
     name: Option<&str>,
     args: &Args,
+    out: &mut impl std::io::Write,
 ) -> Result<()> {
-    let interval = Duration::from_secs(args.flag_u64("interval")?.unwrap_or(2).max(1));
-    let idle_limit = args.flag_u64("until-idle")?;
+    let interval = Duration::from_secs(args.flag_u64("interval")?.unwrap_or(10).max(1));
+    let unsubscribed_interval = interval.min(UNSUBSCRIBED_INTERVAL);
+    let idle_limit = args.flag_u64("until-idle")?.map(Duration::from_secs);
     let max_events = args.flag_u64("count")?;
+    let mut outage_reported = false;
+    let mut report_outage = |err: &anyhow::Error, is_new: bool| {
+        if is_new || !outage_reported {
+            eprintln!(
+                "no live subscription: {err:#}; reading history about every {}s until it is back",
+                unsubscribed_interval.as_secs()
+            );
+            outage_reported = true;
+        }
+    };
 
     // Seed the cursor with what already exists so `--follow` shows only new
     // traffic instead of replaying the whole transcript.
     let baseline = client.history(session_id, 80).await?;
-    let mut cursor = newest_seq(&baseline);
+    let mut last_read = std::time::Instant::now();
+    let mut new_events = NewEvents::after(&baseline, last_read);
     let mut emitted = 0u64;
-    let mut last_activity = std::time::Instant::now();
+    let mut last_activity = last_read;
 
     eprintln!(
         "following {}{} from seq {} (interval {}s)",
         name.unwrap_or("primary"),
         session_id.map(|id| format!(" ({id})")).unwrap_or_default(),
-        cursor,
+        new_events.cursor,
         interval.as_secs()
     );
+    // The first round subscribes. The baseline comes before it, so that a slow
+    // answer cannot hide a message, and the read that follows closes the gap.
+    let mut subscription = None;
+    let mut subscribe_at = last_read;
 
     loop {
-        tokio::time::sleep(interval).await;
-        let history = match client.history(session_id, 80).await {
-            Ok(history) => history,
-            Err(err) => {
-                eprintln!("history poll failed: {err}");
-                continue;
+        // Nothing may announce the end of a reply once more if history lagged
+        // behind the notification, so an unfinished one is read again soon.
+        let longest = if subscription.is_some() && new_events.unfinished.is_empty() {
+            interval
+        } else {
+            unsubscribed_interval
+        };
+        let mut pause = longest.saturating_sub(last_read.elapsed());
+        if let Some(idle) = idle_limit {
+            // Wake at the idle limit too, or a long `--interval` overshoots it.
+            pause = pause.min(idle.saturating_sub(last_activity.elapsed()));
+        }
+        match &mut subscription {
+            Some(open) => {
+                let gap = MIN_READ_GAP.saturating_sub(last_read.elapsed());
+                if let Err(err) = wait_for_news(open, pause, gap, &mut last_activity).await {
+                    let now = std::time::Instant::now();
+                    // A subscription that ends right after it opened is the
+                    // same outage going on, not a new one.
+                    report_outage(&err, now >= subscribe_at);
+                    subscription = None;
+                    // Let a history read come first: it dials again if the
+                    // socket is dead, and the two would otherwise both do so.
+                    subscribe_at = subscribe_at.max(now + unsubscribed_interval);
+                    continue;
+                }
+            }
+            None if std::time::Instant::now() < subscribe_at => tokio::time::sleep(pause).await,
+            None => {
+                let attempt = client.subscribe_chat(session_id).await;
+                subscribe_at = std::time::Instant::now() + SUBSCRIBE_RETRY;
+                match attempt {
+                    Ok(open) => subscription = Some(open),
+                    Err(err) => {
+                        report_outage(&err, false);
+                        // There is no gap to close, so the next read keeps
+                        // its usual distance from the last one.
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let history = loop {
+            match client.history(session_id, 80).await {
+                Ok(history) => break history,
+                Err(err) => {
+                    eprintln!("history poll failed: {err}");
+                    // Try again soon even with a long `--interval`: the
+                    // notification behind this read does not come twice.
+                    tokio::time::sleep(unsubscribed_interval).await;
+                }
             }
         };
-        let events = history_events(&history);
-        for event in events {
-            let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
-            if seq as u64 <= cursor {
-                continue;
-            }
-            cursor = seq as u64;
+        last_read = std::time::Instant::now();
+        let (finished, changed) = new_events.read(&history, last_read);
+        if changed {
+            last_activity = last_read;
+        }
+        for event in finished {
             // JSON Lines: one event per line so the output can be piped into jq
             // without a growing array.
-            println!("{}", serde_json::to_string(&event)?);
+            writeln!(out, "{}", serde_json::to_string(&event)?)?;
             emitted += 1;
-            last_activity = std::time::Instant::now();
         }
         if let Some(max) = max_events {
             if emitted >= max {
@@ -1238,22 +1322,125 @@ async fn follow_history(
             }
         }
         if let Some(idle) = idle_limit {
-            if last_activity.elapsed() >= Duration::from_secs(idle) {
-                eprintln!("stopped after {idle}s idle");
+            if last_activity.elapsed() >= idle {
+                if !new_events.unfinished.is_empty() {
+                    eprintln!("a reply is not finished yet and was not printed; read it later with `muse history`");
+                }
+                eprintln!("stopped after {}s idle", idle.as_secs());
                 return Ok(());
             }
         }
     }
 }
 
+/// Which history events `--follow` has not printed yet.
+struct NewEvents {
+    /// The highest `seq` read so far.
+    cursor: u64,
+    /// Replies that are still being written, as last read, and since when they
+    /// have not changed. They do not hold up what follows them.
+    unfinished: HashMap<u64, (Value, std::time::Instant)>,
+    /// The last reply of the baseline, if its `status` does not say that it is
+    /// finished. It is either an old reply or the first fragment of a new one, and
+    /// only a change tells.
+    undecided: Option<Value>,
+}
+
+impl NewEvents {
+    fn after(baseline: &Value, now: std::time::Instant) -> Self {
+        let events = history_events(baseline);
+        Self {
+            cursor: newest_seq(baseline),
+            unfinished: events
+                .iter()
+                .filter(|event| client::is_streaming_event(event))
+                .map(|event| (event_seq(event), (event.clone(), now)))
+                .collect(),
+            undecided: events
+                .iter()
+                .filter(|event| client::is_reply(event))
+                .max_by_key(|event| event_seq(event))
+                .filter(|event| !client::is_finished(event, Duration::ZERO))
+                .cloned(),
+        }
+    }
+
+    /// The events to print after a history read, and whether that read showed
+    /// anything new, finished or not.
+    fn read(&mut self, history: &Value, now: std::time::Instant) -> (Vec<Value>, bool) {
+        let mut finished = Vec::new();
+        let mut changed = false;
+        // Rebuilt on each read: a reply that has left the window can no longer
+        // be printed, and must not keep the reads frequent.
+        let mut before = std::mem::take(&mut self.unfinished);
+        for event in history_events(history) {
+            let seq = event_seq(event);
+            let previous = before.remove(&seq);
+            let decided = self
+                .undecided
+                .take_if(|old| event_seq(old) == seq && old != event)
+                .is_some();
+            if seq <= self.cursor && previous.is_none() && !decided {
+                continue;
+            }
+            self.cursor = self.cursor.max(seq);
+            let unchanged_since = previous
+                .filter(|(old, _)| old == event)
+                .map(|(_, since)| since);
+            let since = unchanged_since.unwrap_or(now);
+            let is_finished = client::is_finished(event, now.duration_since(since));
+            changed |= is_finished || unchanged_since.is_none();
+            if is_finished {
+                finished.push(event.clone());
+            } else {
+                self.unfinished.insert(seq, (event.clone(), since));
+            }
+        }
+        (finished, changed)
+    }
+}
+
+/// Wait up to `limit` for the subscription to announce something new, and at
+/// least `gap` once it has. Signs that a reply is being written move
+/// `last_activity`, or `--until-idle` would stop in the middle of a long one.
+async fn wait_for_news(
+    subscription: &mut transport::Subscription,
+    limit: Duration,
+    gap: Duration,
+    last_activity: &mut std::time::Instant,
+) -> Result<()> {
+    let gap_over = tokio::time::Instant::now() + gap.min(limit);
+    let news = async {
+        while !client::may_add_history(&subscription.next().await?) {
+            *last_activity = std::time::Instant::now();
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    if let Ok(outcome) = tokio::time::timeout(limit, news).await {
+        outcome?;
+    }
+    tokio::time::sleep_until(gap_over).await;
+    // One message announces itself several times in a row. The next history read
+    // covers every record that is already here, so they must not cause more.
+    while let Some(record) = subscription.next().now_or_never() {
+        if !client::may_add_history(&record?) {
+            *last_activity = std::time::Instant::now();
+        }
+    }
+    Ok(())
+}
+
 /// Highest `seq` in a history payload.
 fn newest_seq(history: &Value) -> u64 {
     history_events(history)
         .iter()
-        .filter_map(|event| event.get("seq").and_then(Value::as_i64))
+        .map(event_seq)
         .max()
         .unwrap_or(0)
-        .max(0) as u64
+}
+
+fn event_seq(event: &Value) -> u64 {
+    event.get("seq").and_then(Value::as_i64).unwrap_or(0).max(0) as u64
 }
 
 /// The `chat_events` array, tolerating a wrapped payload.
@@ -1264,6 +1451,176 @@ fn history_events<'a>(history: &'a Value) -> &'a [Value] {
         .or_else(|| history.get("result")?.get("chat_events")?.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[])
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use crate::client::tests::connected_client;
+    use crate::transport::tests::{
+        hand_fed, FakeGateway, DROPPED_SESSION, REFUSED_SESSION, STALLED_SESSION, STREAMING_SESSION,
+    };
+
+    /// Run `muse history --follow` with `flags` against a fake gateway, where one
+    /// new event arrives after the baseline, and return what it printed.
+    async fn follow(session_id: &str, flags: &[&str]) -> String {
+        let gateway = FakeGateway::start(true).await;
+        let (client, dir) = connected_client(&gateway.url).await;
+        let mut raw = vec!["history".to_string(), "--follow".to_string()];
+        raw.extend(flags.iter().map(|flag| flag.to_string()));
+        let args = Args::parse(&raw).expect("args");
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            follow_history(&client, Some(session_id), None, &args, &mut out),
+        )
+        .await
+        .expect("a stop long before the interval")
+        .expect("follow");
+        let _ = std::fs::remove_dir_all(dir);
+        String::from_utf8(out).expect("utf-8")
+    }
+
+    // Only the notification can explain a read this early: the interval is far
+    // beyond the time limit in `follow`.
+    #[tokio::test]
+    async fn an_announced_event_is_printed_before_the_interval() {
+        let text = follow("s1", &["--interval=60", "--count=1"]).await;
+        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_falls_back_to_polling() {
+        let text = follow(REFUSED_SESSION, &["--interval=60", "--count=1"]).await;
+        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
+    }
+
+    // The fake gateway ends the first subscription, and the event arrives only
+    // once a second one is open.
+    #[tokio::test]
+    async fn a_dropped_subscription_is_opened_again() {
+        let text = follow(DROPPED_SESSION, &["--interval=60", "--count=1"]).await;
+        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
+    }
+
+    // The message arrives while the subscription attempt is still unanswered.
+    #[tokio::test]
+    async fn an_event_during_a_stalled_subscription_is_printed() {
+        let text = follow(STALLED_SESSION, &["--interval=60", "--count=1"]).await;
+        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
+    }
+
+    // History holds the reply first unfinished and then finished, both times
+    // under the same `seq`. Only the unfinished one is announced.
+    #[tokio::test]
+    async fn a_reply_is_printed_once_it_is_finished() {
+        let text = follow(STREAMING_SESSION, &["--interval=60", "--count=1"]).await;
+        assert_eq!(
+            text,
+            "{\"event_name\":\"message.assistant\",\"seq\":2,\"status\":\"completed\"}\n"
+        );
+    }
+
+    fn history_of(events: &[Value]) -> Value {
+        json!({ "chat_events": events })
+    }
+
+    /// A reply without a `status`.
+    fn bare_reply(seq: u64, text: &str) -> Value {
+        json!({ "event_name": "message.assistant", "seq": seq, "display_text": text })
+    }
+
+    #[test]
+    fn a_fragment_in_the_baseline_is_printed_once_it_is_finished() {
+        let now = std::time::Instant::now();
+        let mut new_events = NewEvents::after(&history_of(&[bare_reply(1, "a")]), now);
+        let mut reply = bare_reply(1, "a b");
+        reply["status"] = json!("completed");
+        let history = history_of(&[reply.clone()]);
+        assert_eq!(new_events.read(&history, now).0, [reply]);
+        assert!(new_events.read(&history, now).0.is_empty());
+    }
+
+    #[test]
+    fn an_old_reply_without_a_status_is_not_printed() {
+        let now = std::time::Instant::now();
+        let history = history_of(&[bare_reply(1, "a"), bare_reply(2, "b")]);
+        let mut new_events = NewEvents::after(&history, now);
+        let later = now + Duration::from_secs(60);
+        assert_eq!(new_events.read(&history, later), (Vec::new(), false));
+        assert!(new_events.unfinished.is_empty());
+    }
+
+    fn after(start: std::time::Instant, seconds: u64) -> std::time::Instant {
+        start + Duration::from_secs(seconds)
+    }
+
+    // The quiet time counts from the last change, not from the first read.
+    #[test]
+    fn a_new_reply_without_a_status_is_printed_after_a_quiet_time() {
+        let start = std::time::Instant::now();
+        let mut new_events = NewEvents::after(&history_of(&[]), start);
+        let whole = history_of(&[bare_reply(1, "a b")]);
+        let fragment = history_of(&[bare_reply(1, "a")]);
+        assert_eq!(
+            new_events.read(&fragment, after(start, 0)),
+            (Vec::new(), true)
+        );
+        assert_eq!(
+            new_events.read(&fragment, after(start, 2)),
+            (Vec::new(), false)
+        );
+        assert_eq!(new_events.read(&whole, after(start, 4)), (Vec::new(), true));
+        assert_eq!(
+            new_events.read(&whole, after(start, 6)),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            new_events.read(&whole, after(start, 9)).0,
+            [bare_reply(1, "a b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_events_causes_one_read() {
+        let (feed, mut subscription) = hand_fed();
+        let record = "{\"event\":\"delta.other\"}\n";
+        feed(record, false);
+        let burst = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            feed(record, false);
+        };
+        let (limit, gap) = (Duration::from_secs(5), Duration::from_millis(200));
+        let mut last_activity = std::time::Instant::now();
+        let (waited, ()) = tokio::join!(
+            wait_for_news(&mut subscription, limit, gap, &mut last_activity),
+            burst
+        );
+        waited.expect("news");
+        assert!(subscription.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reply_being_written_is_activity() {
+        let (feed, mut subscription) = hand_fed();
+        feed("{\"event\":\"delta.text_append\"}\n", false);
+        let before = std::time::Instant::now();
+        let mut last_activity = before;
+        let limit = Duration::from_millis(50);
+        wait_for_news(&mut subscription, limit, Duration::ZERO, &mut last_activity)
+            .await
+            .expect("an open subscription");
+        assert!(last_activity > before);
+    }
+
+    #[tokio::test]
+    async fn the_idle_limit_does_not_wait_for_the_interval() {
+        let started = std::time::Instant::now();
+        let text = follow("s1", &["--interval=60", "--until-idle=1"]).await;
+        assert_eq!(text.lines().count(), 1, "{text}");
+        // The event arrives after 300 ms and starts the idle time again.
+        assert!(started.elapsed() >= Duration::from_millis(1300));
+    }
 }
 
 async fn cmd_cancel(client: &Arc<MuseClient>, args: &Args) -> Result<()> {

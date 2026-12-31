@@ -7,7 +7,7 @@
 
 use crate::exit;
 use crate::http::{Bootstrap, MuseHttp};
-use crate::transport::HatchConnection;
+use crate::transport::{HatchConnection, Subscription};
 use crate::wire::Header;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -29,6 +29,12 @@ pub const CHAT_CAPABILITIES: [&str; 4] = [
 /// the caller always sees a bare "Request timed out" and never learns whether
 /// the gateway stalled, the socket died, or authentication broke.
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How long `/chat/subscribe` may take to accept a subscription.
+///
+/// Measured on 2026-12-31: under 0.4s. The ceiling is short because the caller
+/// falls back to polling history, and an unanswered attempt holds that up.
+const SUBSCRIBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The ceiling an MCP client applies to one call. A request that outlives this
 /// is reported by the client, not by us, and its cause is lost — which is why
@@ -107,7 +113,7 @@ fn looks_like_auth_failure(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anyhow::anyhow;
 
@@ -320,6 +326,14 @@ mod tests {
         let path = dir.join("session.json");
         let client = MuseClient::new(path).expect("client");
         (client, dir)
+    }
+
+    /// A client that already holds a connection to `url`, so it never bootstraps.
+    pub(crate) async fn connected_client(url: &str) -> (Arc<MuseClient>, std::path::PathBuf) {
+        let (client, dir) = scratch_client();
+        let connection = HatchConnection::connect(url, "en").await.expect("dial");
+        *client.connection.lock().await = Some(Arc::new(connection));
+        (Arc::new(client), dir)
     }
 
     #[tokio::test]
@@ -538,6 +552,78 @@ mod tests {
         assert_eq!(decoded, bytes);
         assert!(base64_decode("not base64!").is_err());
     }
+
+    #[test]
+    fn a_reply_with_a_terminal_status_is_finished_at_once() {
+        for status in ["completed", "failed", "error"] {
+            let reply = json!({ "event_name": "message.assistant", "status": status });
+            assert!(is_finished(&reply, std::time::Duration::ZERO), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_reply_without_a_known_status_is_finished_once_it_stops_changing() {
+        for reply in [
+            json!({ "event_name": "message.assistant" }),
+            json!({ "event_name": "message.assistant", "status": "queued" }),
+        ] {
+            assert!(
+                !is_finished(&reply, std::time::Duration::from_secs(2)),
+                "{reply}"
+            );
+            assert!(is_finished(&reply, SETTLE_TIME), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_streaming_reply_is_not_finished_however_long_it_pauses() {
+        let reply = json!({ "event_name": "message.assistant", "status": "streaming" });
+        assert!(!is_finished(&reply, std::time::Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_user_message_needs_no_status() {
+        let message = json!({ "event_name": "message.user" });
+        assert!(is_finished(&message, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn a_first_record_that_reports_a_failure_refuses_the_subscription() {
+        for first in [json!({ "status": "error" }), json!({ "ok": false })] {
+            assert!(check_subscribed(&first).is_err(), "{first}");
+        }
+    }
+
+    // `status: "ok"` is what the gateway sends. A record that says nothing about
+    // the outcome is no reason to give up the subscription.
+    #[test]
+    fn a_first_record_without_a_failure_is_accepted() {
+        for first in [json!({ "status": "ok" }), json!({ "event": "res" })] {
+            assert!(check_subscribed(&first).is_ok(), "{first}");
+        }
+    }
+
+    #[test]
+    fn a_new_message_triggers_a_history_read() {
+        for name in ["message.user", "delta.message_done", "sessions.updated"] {
+            assert!(may_add_history(&json!({ "event": name })), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_triggers_a_history_read() {
+        assert!(may_add_history(&json!({ "event": "message.reaction" })));
+        assert!(may_add_history(&json!({ "seq": 7 })));
+    }
+
+    #[test]
+    fn an_unfinished_reply_triggers_no_history_read() {
+        for name in ["delta.message_start", "delta.text_append", "agent.status"] {
+            for key in ["event", "event_name", "type"] {
+                assert!(!may_add_history(&json!({ key: name })), "{key} {name}");
+            }
+        }
+    }
 }
 
 /// `status` of an event, from the event or from `payload`.
@@ -556,7 +642,7 @@ fn event_status(event: &Value) -> Option<&str> {
 /// its text goes quiet for seconds at a time while tools run, and two identical
 /// polls of a one-character prefix look exactly like a finished short answer.
 /// That is how a fragment such as `"3"` was returned as a complete reply.
-fn is_streaming_event(event: &Value) -> bool {
+pub(crate) fn is_streaming_event(event: &Value) -> bool {
     // Status spellings the gateway has been observed to use for "not finished".
     // Anything not in this list falls through to the metadata check rather than
     // being treated as settled: this function is a veto, and a false negative
@@ -578,6 +664,74 @@ fn is_streaming_event(event: &Value) -> bool {
             .and_then(|metadata| metadata.get("streaming")),
     );
     on_event == Some(true) || on_metadata == Some(true)
+}
+
+pub(crate) fn is_reply(event: &Value) -> bool {
+    event
+        .get("event_name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.starts_with("message.assistant"))
+}
+
+/// Whether `status` says that the event is final.
+///
+/// Only an explicit terminal value counts: the very first delta of a streaming
+/// reply has no `status` yet, and accepting it returns a truncated answer
+/// (observed: a bare ``` fence instead of the command output).
+fn is_settled(event: &Value) -> bool {
+    matches!(
+        event_status(event),
+        Some("completed") | Some("failed") | Some("error")
+    )
+}
+
+/// How long a reply without a known `status` must stay the same before it counts
+/// as finished. Its text can pause while a tool runs, so this is a guess: too
+/// short prints a fragment, and too long only delays the reply.
+const SETTLE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether an event from history can be printed, given how long it has been
+/// read without a change.
+pub(crate) fn is_finished(event: &Value, unchanged_for: std::time::Duration) -> bool {
+    if is_streaming_event(event) {
+        return false;
+    }
+    // The first fragment of a reply has no `status` yet, but a finished reply
+    // can lack one too. A status that is not known may mean either.
+    !is_reply(event) || is_settled(event) || unchanged_for >= SETTLE_TIME
+}
+
+/// Fail if the first record of a subscription is not a success. The gateway sent
+/// `status: "ok"` on 2026-12-31. What a refusal looks like was not measured, so
+/// the `ok` field of the other routes is honoured too.
+fn check_subscribed(first: &Value) -> Result<()> {
+    let refused = first.get("ok").and_then(Value::as_bool) == Some(false)
+        || event_status(first).is_some_and(|status| status != "ok");
+    if refused {
+        return Err(exit::api(format!(
+            "/chat/subscribe refused: {}",
+            crate::tools::render_public(first)
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a live event can mean that history has something new to print.
+///
+/// An unknown event counts. Reading once too often costs a request, while
+/// ignoring the wrong event delays the message until the next `--interval`.
+pub(crate) fn may_add_history(record: &Value) -> bool {
+    // Which key carries the name in a live event was not recorded, so each likely
+    // spelling is tried. A name that is not found would turn every fragment of a
+    // reply into a history read.
+    let name = ["event", "event_name", "type"]
+        .iter()
+        .find_map(|key| record.get(key)?.as_str());
+    match name {
+        // These add no finished entry. `delta.message_done` follows them.
+        Some("agent.status" | "delta.message_start" | "delta.text_append") => false,
+        _ => true,
+    }
 }
 
 /// The only event the text-stability fallback may confirm.
@@ -604,28 +758,10 @@ fn fallback_candidate(history: &Value, sent_message_id: Option<&str>) -> Option<
     // id) sits AT the anchor index, not after it. Skipping it stranded exactly
     // the shape this fallback exists for: a finished reply with no terminal
     // status.
-    let anchored_is_assistant = events[anchor]
-        .get("event_name")
-        .and_then(Value::as_str)
-        .map(|name| name.starts_with("message.assistant"))
-        .unwrap_or(false);
-    let first_candidate = if anchored_is_assistant {
+    let first_candidate = if is_reply(&events[anchor]) {
         anchor
     } else {
         anchor + 1
-    };
-    let is_assistant = |event: &Value| {
-        event
-            .get("event_name")
-            .and_then(Value::as_str)
-            .map(|name| name.starts_with("message.assistant"))
-            .unwrap_or(false)
-    };
-    let is_settled = |event: &Value| {
-        matches!(
-            event_status(event),
-            Some("completed") | Some("failed") | Some("error")
-        )
     };
     let text_of = |event: &Value| {
         event
@@ -642,7 +778,7 @@ fn fallback_candidate(history: &Value, sent_message_id: Option<&str>) -> Option<
             .unwrap_or_default()
     };
     for event in events.iter().skip(first_candidate).rev() {
-        if !is_assistant(event) || is_settled(event) || is_streaming_event(event) {
+        if !is_reply(event) || is_settled(event) || is_streaming_event(event) {
             continue;
         }
         return Some((event.clone(), text_of(event)));
@@ -699,13 +835,6 @@ fn find_turn_reply(history: &Value, sent_message_id: Option<&str>) -> Option<(Va
         .and_then(Value::as_array)
         .or_else(|| history.get("result")?.get("chat_events")?.as_array())?;
 
-    let is_assistant = |event: &Value| {
-        event
-            .get("event_name")
-            .and_then(Value::as_str)
-            .map(|name| name.starts_with("message.assistant"))
-            .unwrap_or(false)
-    };
     let text_of = |event: &Value| {
         event
             .get("display_text")
@@ -720,21 +849,8 @@ fn find_turn_reply(history: &Value, sent_message_id: Option<&str>) -> Option<(Va
             })
             .unwrap_or_default()
     };
-    // `status` lives on the event or inside `payload`. Only an explicit terminal
-    // value counts: the very first delta of a streaming reply has no `status`
-    // yet, and accepting it returns a truncated answer (observed: a bare ```
-    // fence instead of the command output).
-    let is_settled = |event: &Value| {
-        let status = event.get("status").and_then(Value::as_str).or_else(|| {
-            event
-                .get("payload")
-                .and_then(|payload| payload.get("status"))
-                .and_then(Value::as_str)
-        });
-        matches!(status, Some("completed") | Some("failed") | Some("error"))
-    };
     let is_ready =
-        |event: &Value| is_assistant(event) && is_settled(event) && !text_of(event).is_empty();
+        |event: &Value| is_reply(event) && is_settled(event) && !text_of(event).is_empty();
 
     if let Some(sent) = sent_message_id {
         let anchor = events.iter().position(|event| {
@@ -750,7 +866,7 @@ fn find_turn_reply(history: &Value, sent_message_id: Option<&str>) -> Option<(Va
         let input = events[index].clone();
         // An assistant event at the anchor index is itself a candidate: it
         // anchors by `reply_to_message_id`, so the reply IS the anchor.
-        let start = if is_assistant(&events[index]) {
+        let start = if is_reply(&events[index]) {
             index
         } else {
             index + 1
@@ -1199,6 +1315,34 @@ impl MuseClient {
             params["session_id"] = json!(session_id);
         }
         self.rpc("GET", "/chat/history", Some(params)).await
+    }
+
+    /// Subscribe to the live events of one conversation.
+    ///
+    /// Measured on 2026-12-31 with these two capabilities: `/chat/subscribe`
+    /// sends a `res` record and then newline-delimited events as they happen. It
+    /// sends no heartbeat, so silence does not tell an idle conversation from a
+    /// dead socket. The `seq` of a live event counts something other than the
+    /// `seq` in `/chat/history`, so the two must not be compared.
+    pub async fn subscribe_chat(&self, session_id: Option<&str>) -> Result<Subscription> {
+        let mut params = json!({ "capabilities": ["chat_cancel", "delta_stream"] });
+        if let Some(session_id) = session_id {
+            params["session_id"] = json!(session_id);
+        }
+        let connection = self.connect().await?;
+        tokio::time::timeout(SUBSCRIBE_TIMEOUT, async {
+            let mut subscription = connection.subscribe("/chat/subscribe", params).await?;
+            // The `res` record announces nothing, so callers never see it.
+            check_subscribed(&subscription.next().await?)?;
+            Ok(subscription)
+        })
+        .await
+        .map_err(|_| {
+            exit::network(format!(
+                "/chat/subscribe did not answer within {}s",
+                SUBSCRIBE_TIMEOUT.as_secs()
+            ))
+        })?
     }
 
     /// Escape hatch for Hatch routes that do not yet have a dedicated tool.

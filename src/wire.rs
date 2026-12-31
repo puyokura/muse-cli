@@ -313,6 +313,16 @@ pub fn encode_service_frame_response(stream_id: i64, response: &ApplicationRespo
     out
 }
 
+/// Server-side service frame carrying one chunk of a streamed body.
+#[cfg(test)]
+pub fn encode_service_frame_chunk(stream_id: i64, data: &[u8], end_body: bool) -> Vec<u8> {
+    let mut chunk = f_bytes(1, data);
+    chunk.extend_from_slice(&f_bool(2, end_body));
+    let mut out = f_varint(1, stream_id as u64);
+    out.extend_from_slice(&f_bytes(4, &chunk));
+    out
+}
+
 #[cfg(test)]
 fn encode_application_response(response: &ApplicationResponse) -> Vec<u8> {
     let mut out = f_varint(1, response.status as u64);
@@ -540,12 +550,7 @@ mod tests {
 
     #[test]
     fn body_chunk_and_reset_frames_decode() {
-        let chunk = f_bytes(1, b"chunk")
-            .into_iter()
-            .chain(f_bool(2, true))
-            .collect::<Vec<u8>>();
-        let mut frame = f_varint(1, 3);
-        frame.extend_from_slice(&f_bytes(4, &chunk));
+        let frame = encode_service_frame_chunk(3, b"chunk", true);
         match decode_service_frame(&frame).expect("chunk").payload {
             FramePayload::BodyChunk { data, end_body } => {
                 assert_eq!(data, b"chunk");
