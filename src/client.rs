@@ -1124,10 +1124,10 @@ impl MuseClient {
         self.rpc("GET", "/model", None).await
     }
 
-    /// The catalogue an account may switch to. `/model` reports the one the VM
-    /// is running now; this is the list behind the app's picker.
-    pub async fn models(&self) -> Result<Value> {
-        self.rpc("GET", "/api/models/list", None).await
+    /// Peers this Muse is connected to — the network the app shows as other
+    /// Muses, with each relationship's status and trust preset.
+    pub async fn peers(&self) -> Result<Value> {
+        self.rpc("GET", "/api/peers", None).await
     }
 
     pub async fn sessions(&self) -> Result<Value> {

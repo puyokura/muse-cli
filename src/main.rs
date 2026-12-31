@@ -13,8 +13,8 @@ mod client;
 mod doctor;
 mod http;
 mod mcp;
-mod models;
 mod noise;
+mod peers;
 mod quota;
 mod relay;
 mod slash;
@@ -106,7 +106,7 @@ async fn run() -> Result<()> {
         "status" => cmd_status(&client).await,
         "ping" => cmd_ping(&client).await,
         "model" => cmd_model(&client).await,
-        "models" => cmd_models(&client, &args).await,
+        "peers" => cmd_peers(&client, &args).await,
         "threads" => cmd_threads(&client, &args).await,
         "thread" => cmd_thread(&client, &args).await,
         "chat" | "ask" => cmd_chat(&client, &args).await,
@@ -143,7 +143,7 @@ const GLOBAL_FLAGS: [&str; 3] = ["state", "thread", "session"];
 /// wrong conversation returned as if it were the right one is not.
 fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
     let known: &[&str] = match command {
-        "status" | "ping" | "model" | "models" | "logout" | "tools" => &["json"],
+        "status" | "ping" | "model" | "peers" | "logout" | "tools" => &["json"],
         "login" => &["start", "finish", "region"],
         "threads" => &["all", "json"],
         "thread" => &["confirm", "json"],
@@ -251,7 +251,7 @@ WORKSPACE FILES (direct gateway file API)
   muse fs library [--preset recents|media|artifacts]
 
 ACCOUNT
-  muse status | ping | model | models | settings read
+  muse status | ping | model | peers | settings read
   muse settings set-voice <voice-id>
   muse goals list|get|create|update|delete
   muse web <METHOD> /api/... [--json JSON] [--json-file F] [--csrf]
@@ -462,12 +462,12 @@ async fn cmd_model(client: &Arc<MuseClient>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_models(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
-    let value = client.models().await?;
+async fn cmd_peers(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
+    let value = client.peers().await?;
     if args.has("json") {
         println!("{}", cli::render(&value));
     } else {
-        println!("{}", models::render_table(&value));
+        println!("{}", peers::render_table(&value));
     }
     Ok(())
 }

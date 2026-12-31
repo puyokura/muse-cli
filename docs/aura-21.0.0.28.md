@@ -1,55 +1,73 @@
-# Aura 21.0.0.28.138 — what changed for this client
+# Aura 21.0.0.28.138 — what the version adds
 
-Artifact: `Muse from Meta_v21.0.0.28.138_apkpure.com.apk` (baseline: `20.0.0.12.143`)
+Artifact: `Muse from Meta_v21.0.0.28.138_apkpure.com.apk`（基準: `20.0.0.12.143`）
 取得: `apk-dl get com.facebook.aura`（APKPure 経由、2026-12-31）
 
-## Changed
-
-### Manifest
+## Manifest
 
 - versionName `20.0.0.12.143` -> `21.0.0.28.138`、versionCode `1062501718` -> `1062601821`
-- minSdk 29、targetSdk 36 は変化なし
-- permissions 76 -> 80
-  - added `android.permission.CREDENTIAL_MANAGER_SET_ORIGIN`
-  - added `android.permission.SCHEDULE_EXACT_ALARM`
-  - added `android.permission.USE_FULL_SCREEN_INTENT`
-  - added `android.permission.WRITE_SETTINGS`
-- activities 28 -> 28（+1 / -1）
-  - added `com.facebook.aura.commands.alarm.AlarmRingActivity`
-  - removed `com.meta.harbor.internal.sheet.CheckoutSheetActivity`
-- services 42 -> 42、providers 6 -> 6
-- receivers 34 -> 37
-  - added `com.facebook.aura.commands.timer.TimerFireReceiver`
-  - added `com.facebook.aura.commands.alarm.ExactAlarmPermissionReceiver`
-  - added `com.facebook.push.fcm.TrustedFirebaseInstanceIdReceiver`
+- minSdk 29、targetSdk 36 は据え置き
+- permissions 76 -> 80。`CREDENTIAL_MANAGER_SET_ORIGIN`、`SCHEDULE_EXACT_ALARM`、`USE_FULL_SCREEN_INTENT`、`WRITE_SETTINGS`
+- activities 28 -> 28（`commands.alarm.AlarmRingActivity` 追加、`harbor.CheckoutSheetActivity` 削除）
+- receivers 34 -> 37（`commands.timer.TimerFireReceiver`、`commands.alarm.ExactAlarmPermissionReceiver`、`push.fcm.TrustedFirebaseInstanceIdReceiver`）
+- services 42、providers 6 は据え置き
 
-### New capability: alarms, timers, reminders
+## 追加されたパッケージ（新規クラス数）
 
-`commands.alarm` と `commands.timer` のパッケージが加わり、端末側でアラーム・タイマー・リマインダーを鳴らす経路が入った。権限もそれに対応する。文字列には `ALARM_SET` / `ALARM_LIST` / `ALARM_DISMISS` / `ALARM_REREGISTER`、`settings.open` の `alarms_reminders` パネルがある。これらは端末上で動くエージェントの道具で、CLI から直接叩く REST 経路ではない。
+21.0 で新しく現れたクラスをパッケージ別に数えた。ビルド間で難読化が変わるため、これは「この版で増えた領域」の目安として扱う。
 
-### New API paths
+| パッケージ | 新規クラス | 内容 |
+|---|---|---|
+| `widgets/museui` | 627 | a2ui のウィジェット定義（`/a2ui/catalogs/muse_ui_*` を参照） |
+| `experiences` | 77 | 体験の予約（`EXPERIENCE_AVAILABILITY`、`EXPERIENCE_BOOK_BUTTON`、`EXPERIENCE_DETAILS`、`EXPERIENCE_TIME_CHIP`） |
+| `navigation/key` | 46 | 画面遷移キー（`PeerSpaceCollaboratorsSheetKey`、`PeerSpaceMenuSheetKey` など） |
+| `announcements/repo` | 44 | お知らせ |
+| `gateway` | 40 | ゲートウェイ |
+| `shopping/api` | 36 | 商品情報 |
+| `commands/launch` | 28 | 端末側コマンド（アプリ起動） |
+| `confidentialvm/vmswitch` | 26 | VM 切り替え |
+| `partners/voice` | 21 | 音声パートナー |
+| `commands/media` | 17 | 端末側コマンド（メディア） |
+| `commands/timer` | 16 | 端末側コマンド（タイマー） |
+| `share/sharedmessage` | 18 | 共有メッセージ |
+| `auth/teams` | 18 | チーム認証 |
+| `commands/devicesettings` | 13 | 端末側コマンド（設定画面を開く） |
+| `localbrowser/connector` | 13 | ローカルブラウザ接続 |
+| `skills/repo` / `skills/connect` | 23 | スキル |
 
-21.0 の dex に新しく現れた経路。
+## 端末側コマンド（エージェントの道具）
 
-- `api/models/list`
-- `api/migration/export` / `api/migration/import`
-- `api/experiences/availability` / `details` / `events`
-- `api/avatar/asset-eligibility`
+`commands/` 配下が増え、エージェントが端末を操作できる範囲が広がった。文字列から読み取れるもの。
 
-`api/models/list` は `/model` とは別物で、アカウントが切り替えられるモデルの一覧。CLI はこれを `muse models` として実装した。
+- アラーム・タイマー・リマインダー: `ALARM_SET` / `ALARM_LIST` / `ALARM_DISMISS` / `ALARM_REREGISTER`、`TimerFireReceiver`
+- 共有: `ShareContentHandler`、`share/sharedmessage`
+- 起動・メディア・設定: `commands/launch`、`commands/media`、`commands/devicesettings`
 
-## Unchanged
+これらは端末上で動くエージェントの道具で、CLI から叩く REST 経路ではない。
 
-- クライアントが実際に呼ぶ経路のうち、`chat/stream`、`fs/list`、`approvals`、`fs/stat`、`fs/write` などは 21.0 の dex にも存在する
-- `delta.*` のストリーミングイベント、ヘッダ定数（`X-API-Version` = `1.0.0`、`x-request-id`、`Authorization`）は両版に存在
-- 手書き protobuf のフィールド名（`service`、`payload`、`reset`、`verb`、`framing`）は両版に存在
+## 追加された API 経路と到達性
 
-## Not established
+21.0 の dex に新しく現れた `api/` と `hatch/` の経路は 10 本。ログイン済みの実アカウントで読み取りを実測した。
 
-21.0 の APK は dex 5 本・文字列 184,136 個で、20.12 の dex 8 本・308,673 個より小さい。クラス数も 51,153 対 83,109 で、ビルド間の難読化・統合の差が大きい。このため「21.0 に無い文字列」を機能削除の証拠として扱わない。実際 `/fs/search`、`/api/identity`、`/api/hatch/vm/wake` は 21.0 の dex から見えないが、サーバ側に経路が残っているかは dex では決まらない。
+| 経路 | 実測 |
+|---|---|
+| `api/peers` 系（既存） | 200。`api/peers/connections`、`invites`、`activity`、`shared`、`inbox` も 200 |
+| `api/peers/{id}/pair-clip/{id}` | 400 `invalid muse id`（経路は存在。実 id が要る） |
+| `api/experiences/availability` | 400 `missing field options_ref`（経路は存在） |
+| `api/experiences/events` | 403 `matched route missing from endpoint ACL` |
+| `api/avatar/asset-eligibility` | 200 `{"muse_charm": false}` |
+| `api/models/list` | 404 `route not found`（GET / POST とも） |
+| `api/models/select` | 404 |
+| `api/shopping/product-summary` | 404 |
+| `api/migration/export` / `import` | 404 |
+| `api/peers/messages` | 403 ACL |
 
-ライブ実測は未了。このホストの保存済みセッションが `401 hatchAdmissionInvalidated` を返し、`ping` と `rpc` が `bootstrap page did not expose gatewayUrl` で止まる。`muse models` の実応答も未取得で、表の列は複数形の候補キーを許容する実装にしてある。
+`api/models/list` はゲートウェイには無い。muse.ai の `web` 面で叩くと Next.js の HTML が返るため、アプリ内の経路定数は別の面を指している。この経路を根拠に CLI へコマンドを足すのは誤りで、実装した `muse models` は撤回した。
 
-## Verdict
+## クライアントへの反映
 
-追加された経路のうち `api/models/list` を `muse models`（CLI）と `muse_models`（MCP）として実装した。既存経路のコードに変更は要らない。動的確認だけがログイン待ち。
+`/api/peers` を `muse peers`（CLI）と `muse_peers`（MCP、38 ツール目）として追加した。接続先の Muse ごとに、関係の状態・trust preset・直近の発言を出す。`--json` は生の応答を返す。
+
+## 未確定
+
+21.0 の APK は dex 5 本・文字列 184,136 個で、20.12 の 8 本・308,673 個より小さい。クラス数も 51,153 対 83,109。この差は難読化と統合の違いを含むため、「21.0 に文字列が無い」を機能削除の証拠にしない。`/fs/search`、`/api/identity`、`/api/hatch/vm/wake` は 21.0 の dex から見えないが、サーバ側の存否は別問題で、実測では `/api/identity` は 200 を返した。

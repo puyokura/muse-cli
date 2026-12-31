@@ -90,8 +90,8 @@ pub fn definitions() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
-            "name": "muse_models",
-            "description": "List the models this account may switch to (the catalogue behind the app's picker). /model reports the one the VM runs now; this reports the choices.",
+            "name": "muse_peers",
+            "description": "List the other Muses this account is connected to, with each relationship status, trust preset and last activity.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
@@ -780,7 +780,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
         }
         "muse_ping" => Ok(pretty(client.ping().await?)),
         "muse_model" => Ok(pretty(client.model().await?)),
-        "muse_models" => Ok(pretty(client.models().await?)),
+        "muse_peers" => Ok(pretty(client.peers().await?)),
         "muse_sessions" => Ok(pretty(client.sessions().await?)),
         "muse_history" => {
             let session_id = args.get("session_id").and_then(Value::as_str);

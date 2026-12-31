@@ -316,7 +316,7 @@ muse chat --image <path>    添付を画像として送る（インラインで�
 ```
 
 ```
-muse ping | model | models | status
+muse ping | model | peers | status
 muse history [--thread N] [--limit N]
 muse cancel <session-id>
 muse settings read
@@ -536,7 +536,7 @@ stdio の JSON-RPC。ツールは 38 個。
 | ツール | 内容 |
 |---|---|
 | `muse_status` / `muse_login_start` / `muse_login_verify` / `muse_logout` | 認証 |
-| `muse_ping` / `muse_model` / `muse_models` | 疎通・現在のモデル・切り替え可能なモデル一覧 |
+| `muse_ping` / `muse_model` / `muse_peers` | 疎通・現在のモデル・接続先の Muse 一覧 |
 | `muse_sessions` / `muse_history` / `muse_ask` / `muse_cancel` | 会話 |
 | `muse_threads` / `muse_thread` | サブチャットの一覧・作成・管理 |
 | `muse_fs_list` / `muse_fs_stat` / `muse_fs_read` / `muse_fs_write` / `muse_fs_upload` / `muse_fs_delete` / `muse_fs_rename` | ワークスペース |
