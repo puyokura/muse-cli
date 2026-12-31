@@ -1,9 +1,8 @@
 use crate::client::MuseClient;
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::BufRead;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -34,10 +33,12 @@ on the wire. There is no per-turn request id: the transport generates its own \
 x-request-id, and the relay turn is correlated through the returned sent_message_id \
 instead.
 
-Destructive calls (muse_rpc DELETE/PUT, muse_goals delete, muse_session_action delete) \
-need confirm=true. muse_fs_delete does not ask, and there is no restore route.";
+Destructive calls (muse_rpc DELETE/PUT/PATCH, muse_fs_delete, muse_goals delete, \
+muse_session_action delete) need confirm=true.";
 
 type SharedWriter = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
+
+const MAX_CONCURRENT_TOOLS: usize = 8;
 
 pub struct Server {
     client: Arc<MuseClient>,
@@ -49,12 +50,26 @@ impl Server {
     }
 
     pub async fn serve_stdio(&self) -> Result<()> {
-        let stdin = std::io::stdin();
+        let stdin = tokio::io::stdin();
+        let mut reader = tokio::io::BufReader::new(stdin);
         let stdout: SharedWriter = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+        let (write_failed_tx, mut write_failed_rx) = tokio::sync::watch::channel(false);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOLS));
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut write_broken = false;
         let mut line = String::new();
         loop {
             line.clear();
-            let read = stdin.lock().read_line(&mut line)?;
+            let read = tokio::select! {
+                result = reader.read_line(&mut line) => result?,
+                _ = write_failed_rx.changed() => {
+                    if *write_failed_rx.borrow() {
+                        write_broken = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
             if read == 0 {
                 break;
             }
@@ -67,7 +82,13 @@ impl Server {
                 Err(err) => {
                     let response =
                         error_response(Value::Null, -32700, &format!("parse error: {err}"));
-                    write_line(&stdout, &response.to_string()).await;
+                    if let Err(err) = write_line(&stdout, &response.to_string()).await {
+                        if stdout_closed(&err) {
+                            write_broken = true;
+                            break;
+                        }
+                        return Err(err.into());
+                    }
                     continue;
                 }
             };
@@ -78,7 +99,31 @@ impl Server {
                 .unwrap_or_default();
             let params = request.get("params").cloned().unwrap_or(Value::Null);
 
-            if let Some(outcome) = self.dispatch(method, params, &id, &stdout).await {
+            if method == "tools/call" {
+                let Some(id) = id else {
+                    continue;
+                };
+                let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                    break;
+                };
+                let client = self.client.clone();
+                let stdout = stdout.clone();
+                let failed = write_failed_tx.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let outcome = call_tool(&client, params).await;
+                    let response = match outcome {
+                        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        Err((code, message)) => error_response(id, code, &message),
+                    };
+                    if write_line(&stdout, &response.to_string()).await.is_err() {
+                        let _ = failed.send(true);
+                    }
+                });
+                continue;
+            }
+
+            if let Some(outcome) = self.dispatch(method) {
                 let Some(id) = id else {
                     continue;
                 };
@@ -86,19 +131,29 @@ impl Server {
                     Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                     Err((code, message)) => error_response(id, code, &message),
                 };
-                write_line(&stdout, &response.to_string()).await;
+                if let Err(err) = write_line(&stdout, &response.to_string()).await {
+                    if stdout_closed(&err) {
+                        write_broken = true;
+                        break;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+        if write_broken {
+            tasks.abort_all();
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(err) = result {
+                if err.is_panic() && !write_broken {
+                    return Err(anyhow::anyhow!("MCP tool task failed: {err}"));
+                }
             }
         }
         Ok(())
     }
 
-    async fn dispatch(
-        &self,
-        method: &str,
-        params: Value,
-        id: &Option<Value>,
-        stdout: &SharedWriter,
-    ) -> Option<Result<Value, (i64, String)>> {
+    fn dispatch(&self, method: &str) -> Option<Result<Value, (i64, String)>> {
         match method {
             "initialize" => Some(Ok(json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -112,22 +167,6 @@ impl Server {
             "notifications/initialized" | "initialized" => None,
             "ping" => Some(Ok(json!({}))),
             "tools/list" => Some(Ok(json!({ "tools": crate::tools::definitions() }))),
-            "tools/call" => {
-                let Some(id) = id.clone() else {
-                    return Some(Err((-32600, "tools/call requires an id".to_string())));
-                };
-                let client = self.client.clone();
-                let stdout = stdout.clone();
-                tokio::spawn(async move {
-                    let outcome = call_tool(&client, params).await;
-                    let response = match outcome {
-                        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                        Err((code, message)) => error_response(id, code, &message),
-                    };
-                    write_line(&stdout, &response.to_string()).await;
-                });
-                None
-            }
             other => Some(Err((-32601, format!("method not found: {other}")))),
         }
     }
@@ -154,11 +193,18 @@ async fn call_tool(client: &Arc<MuseClient>, params: Value) -> Result<Value, (i6
     }
 }
 
-async fn write_line(stdout: &SharedWriter, line: &str) {
+async fn write_line(stdout: &SharedWriter, line: &str) -> std::io::Result<()> {
     let mut out = stdout.lock().await;
-    let _ = out.write_all(line.as_bytes()).await;
-    let _ = out.write_all(b"\n").await;
-    let _ = out.flush().await;
+    out.write_all(line.as_bytes()).await?;
+    out.write_all(b"\n").await?;
+    out.flush().await
+}
+
+fn stdout_closed(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
