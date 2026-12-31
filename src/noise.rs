@@ -318,6 +318,12 @@ impl Initiator {
     }
 }
 
+impl Default for Initiator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Initiator {
     fn drop(&mut self) {
         self.ephemeral = None;

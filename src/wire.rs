@@ -426,3 +426,9 @@ impl Reassembler {
         Ok(Some(assembled))
     }
 }
+
+impl Default for Reassembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}

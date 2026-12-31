@@ -1,25 +1,15 @@
-mod cli;
-mod client;
-mod doctor;
-mod error;
-mod exit;
-mod http;
-mod mcp;
-mod noise;
-mod peers;
-mod quota;
-mod relay;
-mod slash;
-mod thread;
-mod tools;
-mod transport;
-mod usage;
-mod wire;
-
 use anyhow::{anyhow, bail, Context, Result};
-use cli::Args;
-use client::MuseClient;
 use futures_util::FutureExt;
+use muse_cli::approvals::{
+    bulk_breakdown, bulk_decisions, bulk_needs_confirm, compact_approval, count_unusable_pending,
+    decide_summary, ensure_all_decided, is_passive_decision, select_pending, validate_decision,
+};
+use muse_cli::cli::Args;
+use muse_cli::client::MuseClient;
+use muse_cli::{
+    cli, client, doctor, exit, http, mcp, peers, quota, relay, slash, thread, tools, transport,
+    usage,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -353,7 +343,7 @@ fn session_flag(args: &Args) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    if !crate::relay::is_uuid(raw) {
+    if !relay::is_uuid(raw) {
         bail!("--session expects a lower-case session UUID; got `{raw}`");
     }
     Ok(Some(raw.to_string()))
@@ -1905,33 +1895,6 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     }
 }
 
-pub(crate) const APPROVAL_FIELDS: [&str; 14] = [
-    "approval_id",
-    "status",
-    "policy_subject",
-    "binary_path",
-    "host",
-    "port",
-    "path",
-    "method",
-    "decision",
-    "decision_reason",
-    "decision_options",
-    "reason",
-    "requested_at_ms",
-    "request_expires_at_ms",
-];
-
-pub(crate) fn compact_approval(entry: &Value) -> Value {
-    let mut out = serde_json::Map::new();
-    for name in APPROVAL_FIELDS {
-        if let Some(value) = entry.get(name) {
-            out.insert(name.to_string(), value.clone());
-        }
-    }
-    Value::Object(out)
-}
-
 fn reject_selection_flags(args: &Args, action: &str) -> Result<()> {
     let mut mentioned: Vec<String> = Vec::new();
     if args.has("all") {
@@ -1955,10 +1918,6 @@ fn reject_selection_flags(args: &Args, action: &str) -> Result<()> {
             "apply"
         }
     );
-}
-
-pub(crate) fn bulk_needs_confirm(decision: &str, subjects: &[String]) -> bool {
-    !is_passive_decision(decision) || subjects.is_empty()
 }
 
 pub(crate) fn validate_confirm(args: &Args, decision: &str, subjects: &[String]) -> Result<()> {
@@ -2051,97 +2010,6 @@ async fn bulk_decide(client: &Arc<MuseClient>, args: &Args, rest: &[String]) -> 
     ensure_all_decided(&summary)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BulkTarget {
-    pub approval_id: String,
-    pub policy_subject: String,
-}
-
-pub(crate) fn count_unusable_pending(snapshot: &Value) -> usize {
-    let pending: Vec<Value> = ["pending", "pending_approvals"]
-        .iter()
-        .find_map(|key| snapshot.get(key).and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
-    pending
-        .iter()
-        .filter(|entry| entry.get("approval_id").and_then(Value::as_str).is_none())
-        .count()
-}
-
-pub(crate) fn select_pending(snapshot: &Value, subjects: &[String]) -> Vec<BulkTarget> {
-    let pending: Vec<Value> = ["pending", "pending_approvals"]
-        .iter()
-        .find_map(|key| snapshot.get(key).and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
-    pending
-        .iter()
-        .filter_map(|entry| {
-            let approval_id = entry.get("approval_id").and_then(Value::as_str)?;
-            let policy_subject = entry
-                .get("policy_subject")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if !subjects.is_empty() && !subjects.iter().any(|want| want == &policy_subject) {
-                return None;
-            }
-            Some(BulkTarget {
-                approval_id: approval_id.to_string(),
-                policy_subject,
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn bulk_breakdown(targets: &[BulkTarget]) -> Value {
-    let mut counts = serde_json::Map::new();
-    for target in targets {
-        let key = if target.policy_subject.is_empty() {
-            "(none)".to_string()
-        } else {
-            target.policy_subject.clone()
-        };
-        let next = counts.get(&key).and_then(Value::as_u64).unwrap_or(0) + 1;
-        counts.insert(key, json!(next));
-    }
-    Value::Object(counts)
-}
-
-pub(crate) fn bulk_decisions(targets: &[BulkTarget], decision: &str) -> Value {
-    Value::Array(
-        targets
-            .iter()
-            .map(|target| json!({ "approval_id": target.approval_id, "decision": decision }))
-            .collect(),
-    )
-}
-
-pub(crate) fn is_passive_decision(decision: &str) -> bool {
-    matches!(decision, "allow_once" | "deny")
-}
-
-pub(crate) const DECISIONS: [&str; 7] = [
-    "allow_once",
-    "allow_session",
-    "allow_today",
-    "allow_always",
-    "auto_allow",
-    "deny",
-    "deny_always",
-];
-
-fn validate_decision(decision: &str) -> Result<()> {
-    if DECISIONS.contains(&decision) {
-        return Ok(());
-    }
-    bail!(
-        "unknown decision `{decision}`; expected one of {}",
-        DECISIONS.join(", ")
-    )
-}
-
 fn approval_line(entry: &Value, tag: &str) -> String {
     let id = entry
         .get("approval_id")
@@ -2184,59 +2052,6 @@ fn find_approval(snapshot: &Value, approval_id: &str) -> Option<Value> {
         }
     }
     None
-}
-
-pub(crate) fn decide_summary(result: &Value) -> Value {
-    let results = result
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let rows: Vec<Value> = results
-        .iter()
-        .map(|row| {
-            json!({
-                "approval_id": row.get("approval_id").cloned().unwrap_or(Value::Null),
-                "success": row.get("success").cloned().unwrap_or(Value::Null),
-                "error": row.get("error").cloned().unwrap_or(Value::Null),
-                "decision": row
-                    .get("approval")
-                    .and_then(|approval| approval.get("decision"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                "decision_reason": row
-                    .get("approval")
-                    .and_then(|approval| approval.get("decision_reason"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-    let succeeded = rows
-        .iter()
-        .filter(|row| row.get("success").and_then(Value::as_bool) == Some(true))
-        .count();
-    json!({
-        "attempted": rows.len(),
-        "decided": succeeded,
-        "failed": rows.len() - succeeded,
-        "results": rows,
-    })
-}
-
-fn ensure_all_decided(summary: &Value) -> Result<()> {
-    let failed = summary.get("failed").and_then(Value::as_u64).unwrap_or(0);
-    if failed == 0 {
-        return Ok(());
-    }
-    Err(exit::partial(format!(
-        "{failed} of {} approvals were not decided; the summary above lists which, and \
-         re-running would re-apply the ones that did succeed",
-        summary
-            .get("attempted")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    )))
 }
 
 async fn cmd_service(client: &Arc<MuseClient>, args: &Args) -> Result<()> {

@@ -614,8 +614,14 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         recent.clear();
                     }
                     if !verbose {
-                        pending = pending.iter().map(crate::compact_approval).collect();
-                        recent = recent.iter().map(crate::compact_approval).collect();
+                        pending = pending
+                            .iter()
+                            .map(crate::approvals::compact_approval)
+                            .collect();
+                        recent = recent
+                            .iter()
+                            .map(crate::approvals::compact_approval)
+                            .collect();
                     }
                     Ok(pretty(json!({
                         "emitted_at_ms": snapshot.get("emitted_at_ms").cloned().unwrap_or(Value::Null),
@@ -658,10 +664,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             .unwrap_or(false);
                     if bulk {
                         let decision = required_str(&args, "decision")?;
-                        if !crate::DECISIONS.contains(&decision.as_str()) {
+                        if !crate::approvals::DECISIONS.contains(&decision.as_str()) {
                             bail!(
                                 "unknown decision `{decision}`; expected one of {}",
-                                crate::DECISIONS.join(", ")
+                                crate::approvals::DECISIONS.join(", ")
                             );
                         }
                         let subjects: Vec<String> = args
@@ -675,7 +681,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             })
                             .unwrap_or_default();
 
-                        if crate::bulk_needs_confirm(&decision, &subjects)
+                        if crate::approvals::bulk_needs_confirm(&decision, &subjects)
                             && !args
                                 .get("confirm")
                                 .and_then(Value::as_bool)
@@ -693,8 +699,8 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             );
                         }
                         let snapshot = client.approvals().await?;
-                        let targets = crate::select_pending(&snapshot, &subjects);
-                        let breakdown = crate::bulk_breakdown(&targets);
+                        let targets = crate::approvals::select_pending(&snapshot, &subjects);
+                        let breakdown = crate::approvals::bulk_breakdown(&targets);
                         if targets.is_empty() {
                             return Ok(pretty(json!({
                                 "selected": 0,
@@ -727,9 +733,9 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                             })));
                         }
                         let result = client
-                            .decide_approvals(crate::bulk_decisions(&targets, &decision))
+                            .decide_approvals(crate::approvals::bulk_decisions(&targets, &decision))
                             .await?;
-                        let mut summary = crate::decide_summary(&result);
+                        let mut summary = crate::approvals::decide_summary(&result);
                         if let Some(object) = summary.as_object_mut() {
                             object.insert("selected".to_string(), json!(targets.len()));
                             object.insert("subjects".to_string(), json!(subjects));
@@ -771,13 +777,13 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         bail!("decide needs approval_id or approval_ids");
                     }
                     let decision = required_str(&args, "decision")?;
-                    if !crate::DECISIONS.contains(&decision.as_str()) {
+                    if !crate::approvals::DECISIONS.contains(&decision.as_str()) {
                         bail!(
                             "unknown decision `{decision}`; expected one of {}",
-                            crate::DECISIONS.join(", ")
+                            crate::approvals::DECISIONS.join(", ")
                         );
                     }
-                    if !crate::is_passive_decision(&decision)
+                    if !crate::approvals::is_passive_decision(&decision)
                         && !args
                             .get("confirm")
                             .and_then(Value::as_bool)
@@ -793,7 +799,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         .map(|id| json!({ "approval_id": id, "decision": decision }))
                         .collect();
                     let result = client.decide_approvals(Value::Array(decisions)).await?;
-                    Ok(pretty(crate::decide_summary(&result)))
+                    Ok(pretty(crate::approvals::decide_summary(&result)))
                 }
                 other => bail!("unknown approvals action {other}; expected list/show/decide"),
             }
@@ -1583,7 +1589,7 @@ fn guard_account_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_destructive(method: &str, path: &str) -> bool {
+pub fn is_destructive(method: &str, path: &str) -> bool {
     let method = method.to_ascii_uppercase();
     if matches!(method.as_str(), "DELETE" | "PUT" | "PATCH") {
         return true;

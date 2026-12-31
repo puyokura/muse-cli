@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["muse", "meta", "cli", "mcp"]
 categories = ["command-line-utilities"]
 
+[lib]
+name = "muse_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "muse"
 path = "src/main.rs"

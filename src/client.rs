@@ -52,7 +52,7 @@ fn retryable_after_socket_drop(method: &str) -> bool {
     method.eq_ignore_ascii_case("GET")
 }
 
-pub(crate) fn is_reusable(closed_reason: Option<&str>) -> bool {
+pub fn is_reusable(closed_reason: Option<&str>) -> bool {
     closed_reason.is_none()
 }
 
@@ -70,7 +70,7 @@ fn event_status(event: &Value) -> Option<&str> {
     })
 }
 
-pub(crate) fn is_streaming_event(event: &Value) -> bool {
+pub fn is_streaming_event(event: &Value) -> bool {
     if matches!(
         event_status(event),
         Some("streaming") | Some("in_progress") | Some("generating")
@@ -89,7 +89,7 @@ pub(crate) fn is_streaming_event(event: &Value) -> bool {
     on_event == Some(true) || on_metadata == Some(true)
 }
 
-pub(crate) fn is_reply(event: &Value) -> bool {
+pub fn is_reply(event: &Value) -> bool {
     event
         .get("event_name")
         .and_then(Value::as_str)
@@ -105,7 +105,7 @@ fn is_settled(event: &Value) -> bool {
 
 const SETTLE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(crate) fn is_finished(event: &Value, unchanged_for: std::time::Duration) -> bool {
+pub fn is_finished(event: &Value, unchanged_for: std::time::Duration) -> bool {
     if is_streaming_event(event) {
         return false;
     }
@@ -125,7 +125,7 @@ fn check_subscribed(first: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn may_add_history(record: &Value) -> bool {
+pub fn may_add_history(record: &Value) -> bool {
     let name = ["event", "event_name", "type"]
         .iter()
         .find_map(|key| record.get(key)?.as_str());
