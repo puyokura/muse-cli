@@ -113,14 +113,16 @@ impl Transport {
 
 pub struct HatchConnection {
     locator: String,
-    tx_frames: mpsc::UnboundedSender<Vec<u8>>,
-    streams: Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Incoming>>>>,
+    tx_frames: mpsc::Sender<Vec<u8>>,
+    streams: Arc<Mutex<HashMap<i64, mpsc::Sender<Incoming>>>>,
     next_stream_id: AtomicI64,
     locale: String,
     closed: Arc<Mutex<Option<String>>>,
 
     last_frame_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
+
+const STREAM_QUEUE_CAPACITY: usize = 64;
 
 pub fn proxy_url_for_host(
     host: &str,
@@ -317,11 +319,11 @@ impl HatchConnection {
             rx,
             reassembler: Reassembler::new(),
         }));
-        let streams: Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Incoming>>>> =
+        let streams: Arc<Mutex<HashMap<i64, mpsc::Sender<Incoming>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(Mutex::new(None::<String>));
         let last_frame_at = Arc::new(Mutex::new(None::<std::time::Instant>));
-        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(STREAM_QUEUE_CAPACITY);
 
         {
             let transport = transport.clone();
@@ -363,15 +365,18 @@ impl HatchConnection {
                         }
                     };
                     let Some(frame) = frame else { continue };
+                    let stream_id = frame.stream_id;
                     *last_frame_at.lock().await = Some(std::time::Instant::now());
-                    let sender = streams.lock().await.get(&frame.stream_id).cloned();
+                    let sender = streams.lock().await.get(&stream_id).cloned();
                     if let Some(sender) = sender {
-                        let _ = sender.send(Incoming::Frame(frame));
+                        if sender.try_send(Incoming::Frame(frame)).is_err() {
+                            streams.lock().await.remove(&stream_id);
+                        }
                     }
                 }
                 let reason = closed.lock().await.clone();
                 for (_, sender) in streams.lock().await.drain() {
-                    let _ = sender.send(Incoming::Closed(reason.clone()));
+                    let _ = sender.try_send(Incoming::Closed(reason.clone()));
                 }
             });
         }
@@ -433,7 +438,7 @@ impl HatchConnection {
         json_body: bool,
         service: u64,
         extra: &[Header],
-    ) -> Result<(i64, mpsc::UnboundedReceiver<Incoming>)> {
+    ) -> Result<(i64, mpsc::Receiver<Incoming>)> {
         let closed_reason = { self.closed.lock().await.clone() };
         if let Some(reason) = closed_reason {
             return Err(exit::network(format!(
@@ -451,7 +456,7 @@ impl HatchConnection {
         let service_frame = encode_service_frame_request(stream_id, &request);
         let envelope = encode_service_request(service, &service_frame);
 
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(STREAM_QUEUE_CAPACITY);
         {
             let mut streams = self.streams.lock().await;
 
@@ -466,7 +471,7 @@ impl HatchConnection {
                 "Hatch connection is closed: {reason}"
             )));
         }
-        if self.tx_frames.send(envelope).is_err() {
+        if self.tx_frames.send(envelope).await.is_err() {
             self.streams.lock().await.remove(&stream_id);
             return Err(exit::network(format!(
                 "Hatch writer task is not running ({})",
@@ -502,6 +507,7 @@ impl HatchConnection {
             .open_stream(method, &path, body, json_body, service, extra)
             .await?;
 
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(timeout, async {
             let mut status = 0u32;
             let mut chunks: Vec<u8> = Vec::new();
@@ -549,7 +555,6 @@ impl HatchConnection {
         match result {
             Ok(inner) => inner,
             Err(_) => {
-                let started = std::time::Instant::now() - timeout;
                 let busy = {
                     let last = self.last_frame_at.lock().await;
                     matches!(*last, Some(at) if at >= started)
@@ -665,7 +670,7 @@ impl HatchConnection {
         drop(slot);
         let senders: Vec<_> = self.streams.lock().await.drain().map(|(_, s)| s).collect();
         for sender in senders {
-            let _ = sender.send(Incoming::Closed(Some("closed by client".to_string())));
+            let _ = sender.try_send(Incoming::Closed(Some("closed by client".to_string())));
         }
     }
 
@@ -675,7 +680,7 @@ impl HatchConnection {
 }
 
 pub struct Subscription {
-    receiver: mpsc::UnboundedReceiver<Incoming>,
+    receiver: mpsc::Receiver<Incoming>,
 
     buffer: Vec<u8>,
 }
