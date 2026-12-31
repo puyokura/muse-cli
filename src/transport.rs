@@ -50,17 +50,32 @@ impl RpcResponse {
 
     pub fn ensure_ok(self) -> Result<Self> {
         if self.status >= 400 {
-            return Err(exit::http_status(
+            let message = format!(
+                "Hatch RPC returned HTTP {}: {}",
                 self.status,
-                format!(
-                    "Hatch RPC returned HTTP {}: {}",
-                    self.status,
-                    truncate(&self.text(), 600)
-                ),
-            ));
+                truncate(&self.text(), 600)
+            );
+            if self.status == 401 || auth_error_code(&self.body) {
+                return Err(exit::auth(message));
+            }
+            return Err(exit::http_status(self.status, message));
         }
         Ok(self)
     }
+}
+
+fn auth_error_code(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let code = value
+        .pointer("/error/code")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("code").and_then(serde_json::Value::as_str));
+    matches!(
+        code,
+        Some("hatchAdmissionInvalidated" | "session_invalid" | "Authentication Error")
+    )
 }
 
 fn describe_timeout(timeout: std::time::Duration) -> String {
@@ -443,7 +458,7 @@ impl HatchConnection {
     ) -> Result<(i64, mpsc::Receiver<Incoming>)> {
         let closed_reason = { self.closed.lock().await.clone() };
         if let Some(reason) = closed_reason {
-            return Err(exit::network(format!(
+            return Err(exit::closed(format!(
                 "Hatch connection is closed: {reason}"
             )));
         }
@@ -469,13 +484,13 @@ impl HatchConnection {
         let closed_now = { self.closed.lock().await.clone() };
         if let Some(reason) = closed_now {
             self.streams.lock().await.remove(&stream_id);
-            return Err(exit::network(format!(
+            return Err(exit::closed(format!(
                 "Hatch connection is closed: {reason}"
             )));
         }
         if self.tx_frames.send(envelope).await.is_err() {
             self.streams.lock().await.remove(&stream_id);
-            return Err(exit::network(format!(
+            return Err(exit::closed(format!(
                 "Hatch writer task is not running ({})",
                 self.locator
             )));
@@ -515,11 +530,11 @@ impl HatchConnection {
             let mut chunks: Vec<u8> = Vec::new();
             loop {
                 let incoming = receiver.recv().await.ok_or_else(|| {
-                    exit::network(format!("Hatch stream {stream_id} ended without a response"))
+                    exit::closed(format!("Hatch stream {stream_id} ended without a response"))
                 })?;
                 match incoming {
                     Incoming::Closed(reason) => {
-                        return Err(exit::network(format!(
+                        return Err(exit::closed(format!(
                             "Hatch connection closed during {method} {path}: {}",
                             reason.unwrap_or_else(|| "unknown".to_string())
                         )));
@@ -700,11 +715,11 @@ impl Subscription {
     async fn receive(&mut self) -> Result<()> {
         let ended = match self.receiver.recv().await {
             Some(Incoming::Frame(frame)) => append_frame(&mut self.buffer, frame.payload),
-            Some(Incoming::Closed(reason)) => Err(exit::network(format!(
+            Some(Incoming::Closed(reason)) => Err(exit::closed(format!(
                 "Hatch connection closed during the subscription: {}",
                 reason.unwrap_or_else(|| "unknown".to_string())
             ))),
-            None => Err(exit::network("the gateway ended the subscription")),
+            None => Err(exit::closed("the gateway ended the subscription")),
         };
         if !matches!(ended, Ok(false)) {
             self.receiver.close();

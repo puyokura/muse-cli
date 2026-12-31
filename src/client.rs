@@ -1,3 +1,4 @@
+use crate::error::{AuthError, TransportError};
 use crate::exit;
 use crate::http::{Bootstrap, MuseHttp};
 use crate::transport::{HatchConnection, Subscription};
@@ -40,12 +41,11 @@ fn unwrap_envelope(value: Value) -> Result<Value> {
 pub(crate) const RECONNECT_ATTEMPTS: usize = 2;
 
 fn looks_like_a_dead_socket(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}");
-    text.contains("Hatch connection is closed")
-        || text.contains("Hatch connection closed")
-        || text.contains("Connection reset without closing handshake")
-        || text.contains("Hatch stream ended without a response")
-        || text.contains("Hatch writer task is not running")
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<TransportError>()
+            .is_some_and(TransportError::is_closed)
+    })
 }
 
 fn retryable_after_socket_drop(method: &str) -> bool {
@@ -57,11 +57,8 @@ pub(crate) fn is_reusable(closed_reason: Option<&str>) -> bool {
 }
 
 fn looks_like_auth_failure(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}");
-    text.contains("HTTP 401")
-        || text.contains("hatchAdmissionInvalidated")
-        || text.contains("session_invalid")
-        || text.contains("Authentication Error")
+    err.chain()
+        .any(|cause| cause.downcast_ref::<AuthError>().is_some())
 }
 
 fn event_status(event: &Value) -> Option<&str> {

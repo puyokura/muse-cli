@@ -1,6 +1,7 @@
 mod cli;
 mod client;
 mod doctor;
+mod error;
 mod exit;
 mod http;
 mod mcp;

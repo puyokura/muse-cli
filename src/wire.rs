@@ -1,3 +1,4 @@
+use crate::error::TransportError;
 pub const MAX_NOISE_CHUNK_PAYLOAD: usize = 65_489;
 pub const MAX_NOISE_CHUNKS: usize = 256;
 pub const MAX_ASSEMBLY_BYTES: usize = 16 * 1024 * 1024;
@@ -43,12 +44,12 @@ pub fn f_bool(field: u32, value: bool) -> Vec<u8> {
     f_varint(field, if value { 1 } else { 0 })
 }
 
-fn read_varint(data: &[u8], mut pos: usize) -> Result<(u64, usize), String> {
+fn read_varint(data: &[u8], mut pos: usize) -> Result<(u64, usize), TransportError> {
     let mut value = 0u64;
     let mut shift = 0u32;
     loop {
         if pos >= data.len() {
-            return Err("protobuf: truncated varint".to_string());
+            return Err(TransportError::protocol("protobuf: truncated varint"));
         }
         let byte = data[pos];
         pos += 1;
@@ -58,7 +59,7 @@ fn read_varint(data: &[u8], mut pos: usize) -> Result<(u64, usize), String> {
         }
         shift += 7;
         if shift > 63 {
-            return Err("protobuf: varint too long".to_string());
+            return Err(TransportError::protocol("protobuf: varint too long"));
         }
     }
 }
@@ -70,7 +71,7 @@ pub enum Field<'a> {
     Fixed64,
 }
 
-pub fn fields(data: &[u8]) -> Result<Vec<(u32, Field<'_>)>, String> {
+pub fn fields(data: &[u8]) -> Result<Vec<(u32, Field<'_>)>, TransportError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
@@ -86,7 +87,7 @@ pub fn fields(data: &[u8]) -> Result<Vec<(u32, Field<'_>)>, String> {
             }
             1 => {
                 if pos + 8 > data.len() {
-                    return Err("protobuf: truncated fixed64".to_string());
+                    return Err(TransportError::protocol("protobuf: truncated fixed64"));
                 }
                 out.push((field, Field::Fixed64));
                 pos += 8;
@@ -96,19 +97,25 @@ pub fn fields(data: &[u8]) -> Result<Vec<(u32, Field<'_>)>, String> {
                 pos = next;
                 let end = pos + len as usize;
                 if end > data.len() {
-                    return Err("protobuf: truncated length-delimited field".to_string());
+                    return Err(TransportError::protocol(
+                        "protobuf: truncated length-delimited field",
+                    ));
                 }
                 out.push((field, Field::Bytes(&data[pos..end])));
                 pos = end;
             }
             5 => {
                 if pos + 4 > data.len() {
-                    return Err("protobuf: truncated fixed32".to_string());
+                    return Err(TransportError::protocol("protobuf: truncated fixed32"));
                 }
                 out.push((field, Field::Fixed32));
                 pos += 4;
             }
-            other => return Err(format!("protobuf: unsupported wire type {other}")),
+            other => {
+                return Err(TransportError::protocol(format!(
+                    "protobuf: unsupported wire type {other}"
+                )))
+            }
         }
     }
     Ok(out)
@@ -167,7 +174,7 @@ pub struct ApplicationResponse {
 }
 
 impl ApplicationResponse {
-    pub fn decode(data: &[u8]) -> Result<Self, String> {
+    pub fn decode(data: &[u8]) -> Result<Self, TransportError> {
         let mut response = ApplicationResponse::default();
         for (field, value) in fields(data)? {
             match (field, value) {
@@ -214,7 +221,7 @@ pub fn encode_service_frame_request(stream_id: i64, request: &ApplicationRequest
     out
 }
 
-pub fn decode_service_frame(data: &[u8]) -> Result<ServiceFrame, String> {
+pub fn decode_service_frame(data: &[u8]) -> Result<ServiceFrame, TransportError> {
     let mut stream_id = 0i64;
     let mut payload: Option<FramePayload> = None;
     for (field, value) in fields(data)? {
@@ -257,7 +264,9 @@ pub fn decode_service_frame(data: &[u8]) -> Result<ServiceFrame, String> {
     }
     match payload {
         Some(payload) => Ok(ServiceFrame { stream_id, payload }),
-        None => Err("protobuf: service frame has no payload".to_string()),
+        None => Err(TransportError::protocol(
+            "protobuf: service frame has no payload",
+        )),
     }
 }
 
@@ -267,13 +276,15 @@ pub fn encode_service_request(service: u64, service_frame: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn decode_service_response(data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn decode_service_response(data: &[u8]) -> Result<Vec<u8>, TransportError> {
     for (field, value) in fields(data)? {
         if let (1, Field::Bytes(raw)) = (field, value) {
             return Ok(raw.to_vec());
         }
     }
-    Err("protobuf: ServiceResponse has no payload".to_string())
+    Err(TransportError::protocol(
+        "protobuf: ServiceResponse has no payload",
+    ))
 }
 
 pub struct NoiseChunk {
@@ -292,7 +303,7 @@ impl NoiseChunk {
         out
     }
 
-    fn decode(data: &[u8]) -> Result<Self, String> {
+    fn decode(data: &[u8]) -> Result<Self, TransportError> {
         let mut chunk = NoiseChunk {
             chunk_id: 0,
             chunk_index: 0,
@@ -312,16 +323,16 @@ impl NoiseChunk {
     }
 }
 
-pub fn split_noise_payload(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+pub fn split_noise_payload(data: &[u8]) -> Result<Vec<Vec<u8>>, TransportError> {
     let total = if data.is_empty() {
         1
     } else {
         data.len().div_ceil(MAX_NOISE_CHUNK_PAYLOAD)
     };
     if total > MAX_NOISE_CHUNKS {
-        return Err(format!(
+        return Err(TransportError::noise(format!(
             "payload too large for Noise framing: {total} chunks (max {MAX_NOISE_CHUNKS})"
-        ));
+        )));
     }
     let chunk_id: i64 = rand::random();
     if data.is_empty() {
@@ -363,16 +374,18 @@ impl Reassembler {
         }
     }
 
-    pub fn feed(&mut self, raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    pub fn feed(&mut self, raw: &[u8]) -> Result<Option<Vec<u8>>, TransportError> {
         let chunk = NoiseChunk::decode(raw)?;
         if chunk.total_chunks < 1 || chunk.total_chunks as usize > MAX_NOISE_CHUNKS {
-            return Err("noise chunk has invalid total_chunks".to_string());
+            return Err(TransportError::noise(
+                "noise chunk has invalid total_chunks",
+            ));
         }
         if chunk.chunk_index >= chunk.total_chunks {
-            return Err("noise chunk has invalid chunk_index".to_string());
+            return Err(TransportError::noise("noise chunk has invalid chunk_index"));
         }
         if chunk.payload.len() > MAX_NOISE_CHUNK_PAYLOAD {
-            return Err("noise chunk payload too large".to_string());
+            return Err(TransportError::noise("noise chunk payload too large"));
         }
 
         let entry = self.pending.entry(chunk.chunk_id).or_insert_with(|| {
@@ -384,17 +397,19 @@ impl Reassembler {
         });
         if entry.0 != chunk.total_chunks {
             self.pending.remove(&chunk.chunk_id);
-            return Err("noise chunk has inconsistent total_chunks".to_string());
+            return Err(TransportError::noise(
+                "noise chunk has inconsistent total_chunks",
+            ));
         }
         let slot = chunk.chunk_index as usize;
         if entry.1[slot].is_some() {
             self.pending.remove(&chunk.chunk_id);
-            return Err("duplicate noise chunk".to_string());
+            return Err(TransportError::noise("duplicate noise chunk"));
         }
         entry.2 += chunk.payload.len();
         if entry.2 > MAX_ASSEMBLY_BYTES {
             self.pending.remove(&chunk.chunk_id);
-            return Err("noise assembly exceeded 16 MiB".to_string());
+            return Err(TransportError::noise("noise assembly exceeded 16 MiB"));
         }
         let received = {
             entry.1[slot] = Some(chunk.payload);

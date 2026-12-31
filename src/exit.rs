@@ -1,3 +1,4 @@
+use crate::error::{ApiError, AuthError, TransportError};
 use anyhow::Error;
 use serde_json::{json, Value};
 use std::fmt;
@@ -82,15 +83,19 @@ pub fn local(message: impl Into<String>) -> Error {
 }
 
 pub fn auth(message: impl Into<String>) -> Error {
-    tagged(Kind::Auth, message)
+    Error::new(AuthError::new(message))
 }
 
 pub fn api(message: impl Into<String>) -> Error {
-    tagged(Kind::Api, message)
+    Error::new(ApiError::new(message))
 }
 
 pub fn network(message: impl Into<String>) -> Error {
-    tagged(Kind::Network, message)
+    Error::new(TransportError::connection(message))
+}
+
+pub fn closed(message: impl Into<String>) -> Error {
+    Error::new(TransportError::closed(message))
 }
 
 pub fn partial(message: impl Into<String>) -> Error {
@@ -117,6 +122,15 @@ pub fn classify(err: &Error) -> Kind {
     for cause in err.chain() {
         if let Some(classified) = cause.downcast_ref::<Classified>() {
             return classified.kind;
+        }
+        if cause.downcast_ref::<AuthError>().is_some() {
+            return Kind::Auth;
+        }
+        if cause.downcast_ref::<ApiError>().is_some() {
+            return Kind::Api;
+        }
+        if cause.downcast_ref::<TransportError>().is_some() {
+            return Kind::Network;
         }
     }
     for cause in err.chain() {
