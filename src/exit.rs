@@ -2,7 +2,6 @@ use anyhow::Error;
 use serde_json::{json, Value};
 use std::fmt;
 
-pub const EXIT_OK: i32 = 0;
 pub const EXIT_LOCAL: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_AUTH: i32 = 3;

@@ -22,12 +22,13 @@ use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_REPLY_TIMEOUT: u64 = 180;
 
-fn main() {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("MUSE_MCP_LOG")
@@ -48,12 +49,12 @@ fn main() {
     match result {
         Ok(()) => {
             flush_streams();
-            std::process::exit(exit::EXIT_OK);
+            ExitCode::SUCCESS
         }
         Err(err) => {
             if let Some(code) = exit::silent_code(&err) {
                 flush_streams();
-                std::process::exit(code);
+                return ExitCode::from(code as u8);
             }
             let kind = exit::classify(&err);
             if json_output {
@@ -65,7 +66,7 @@ fn main() {
                 eprintln!("Error: {err:?}");
             }
             flush_streams();
-            std::process::exit(kind.exit_code());
+            ExitCode::from(kind.exit_code() as u8)
         }
     }
 }

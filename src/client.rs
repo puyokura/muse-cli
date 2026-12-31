@@ -48,6 +48,10 @@ fn looks_like_a_dead_socket(err: &anyhow::Error) -> bool {
         || text.contains("Hatch writer task is not running")
 }
 
+fn retryable_after_socket_drop(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+}
+
 pub(crate) fn is_reusable(closed_reason: Option<&str>) -> bool {
     closed_reason.is_none()
 }
@@ -438,6 +442,7 @@ impl MuseClient {
     }
 
     async fn rpc(&self, method: &str, path: &str, params: Option<Value>) -> Result<Value> {
+        let idempotent = retryable_after_socket_drop(method);
         let mut attempt = 0usize;
         loop {
             attempt += 1;
@@ -447,14 +452,18 @@ impl MuseClient {
                 .await
             {
                 Ok(value) => return Ok(value),
-                Err(err) if looks_like_a_dead_socket(&err) && attempt < RECONNECT_ATTEMPTS => {
-                    tracing::info!(
-                        target: "muse_mcp::noise",
-                        path,
-                        attempt,
-                        "socket died mid-request; dialling again"
-                    );
+                Err(err) if looks_like_a_dead_socket(&err) => {
                     self.disconnect_if_same(&connection).await;
+                    if idempotent && attempt < RECONNECT_ATTEMPTS {
+                        tracing::info!(
+                            target: "muse_mcp::noise",
+                            path,
+                            attempt,
+                            "socket died mid-request; dialling again"
+                        );
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => {
                     return self
