@@ -66,7 +66,20 @@ Artifact: `Muse from Meta_v21.0.0.28.138_apkpure.com.apk`（基準: `20.0.0.12.1
 
 ## クライアントへの反映
 
-`/api/peers` を `muse peers`（CLI）と `muse_peers`（MCP、38 ツール目）として追加した。接続先の Muse ごとに、関係の状態・trust preset・直近の発言を出す。`--json` は生の応答を返す。
+| 追加 | 経路 | 実測 |
+|---|---|---|
+| `muse peers` / `muse_peers` | `GET /api/peers` | 200。2 件、status=verified、trust=restricted |
+| `muse peers inbox` | `GET /api/peers/inbox` | 200。`items` は空 |
+| `muse peers invites` | `GET /api/peers/invites` | 200。3 件、いずれも revoked |
+| `muse peers clip` / `muse_peers action=clip` | `POST /api/peers/{id}/pair-clip/{id}` | 403 ACL。`--confirm` 無しでは送信前に止まる |
+| `muse avatar` / `muse_avatar` | `GET /api/avatar/asset-eligibility` | 200 `{"muse_charm": false}` |
+| `muse experiences search` | `GET /api/search/destinations?query=` | 200。`results` は空 |
+| `muse experiences details` | `GET /api/experiences/details?search_ref=&result_ref=` | 両方必須。片方だけなら 400 `missing field`、偽 ref は 404 `Experience search not found` |
+| `muse experiences availability` | `GET /api/experiences/availability?options_ref=` | 偽 ref は 404 `Experience options not found` |
+
+`experiences` の3段は、検索が空を返すため実データでの通し確認はできていない。パラメータ契約だけを実測で確定させた。`details` は `search_ref` と `result_ref` の両方を要求し、片方だけでは 400 になる。
+
+`peers clip` は関係を変える操作なので `--confirm` を必須にした。実 id が無いため送信成功は未確認で、ACL の 403 を実測した段階で止めている。
 
 ## 未確定
 

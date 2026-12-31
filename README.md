@@ -316,12 +316,18 @@ muse chat --image <path>    添付を画像として送る（インラインで�
 ```
 
 ```
-muse ping | model | peers | status
+muse ping | model | peers | avatar | status
 muse history [--thread N] [--limit N]
 muse cancel <session-id>
 muse settings read
 muse settings set-voice <voice-id>
 muse goals list|get|create|update|delete
+muse peers [list|inbox|invites]
+muse peers clip <muse_id> <clip_id> --confirm
+muse experiences search <query>
+muse experiences details <search_ref> <result_ref>
+muse experiences availability <options_ref>
+muse avatar
 muse web <METHOD> /api/... [--json JSON] [--csrf]
 muse relay <prompt> --muse-session <id> --dsh-session <id> --dsh-model <name>
 muse rpc <METHOD> <path> [--set k=v]... [--json-file F] [--confirm]
@@ -531,12 +537,13 @@ MCP のツール呼び出しは1本の読み取りループから切り離して
 muse mcp
 ```
 
-stdio の JSON-RPC。ツールは 38 個。
+stdio の JSON-RPC。ツールは 40 個。
 
 | ツール | 内容 |
 |---|---|
 | `muse_status` / `muse_login_start` / `muse_login_verify` / `muse_logout` | 認証 |
-| `muse_ping` / `muse_model` / `muse_peers` | 疎通・現在のモデル・接続先の Muse 一覧 |
+| `muse_ping` / `muse_model` / `muse_peers` / `muse_avatar` | 疎通・現在のモデル・接続先の Muse・アバター適格性 |
+| `muse_experiences` | 目的地検索と予約の流れ |
 | `muse_sessions` / `muse_history` / `muse_ask` / `muse_cancel` | 会話 |
 | `muse_threads` / `muse_thread` | サブチャットの一覧・作成・管理 |
 | `muse_fs_list` / `muse_fs_stat` / `muse_fs_read` / `muse_fs_write` / `muse_fs_upload` / `muse_fs_delete` / `muse_fs_rename` | ワークスペース |

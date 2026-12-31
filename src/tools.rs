@@ -91,7 +91,37 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "muse_peers",
-            "description": "List the other Muses this account is connected to, with each relationship status, trust preset and last activity.",
+            "description": "The other Muses this account is connected to. action=list (default) reports each relationship status, trust preset and last activity; inbox reports pending requests; invites reports issued invites and their state; clip sends a clip to a peer and needs confirm=true because it changes the relationship.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "inbox", "invites", "clip"] },
+                    "muse_id": { "type": "string", "description": "Peer muse id, for action=clip" },
+                    "clip_id": { "type": "string", "description": "Clip id, for action=clip" },
+                    "confirm": { "type": "boolean", "description": "Required for action=clip" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "muse_experiences",
+            "description": "Destination search and the booking flow behind it. action=search takes query and returns results with their refs; details takes search_ref and result_ref from that search; availability takes the options_ref a search/detail returns. Routes that the server has closed answer 403 from the ACL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["search", "details", "availability"] },
+                    "query": { "type": "string", "description": "Search text, for action=search" },
+                    "search_ref": { "type": "string", "description": "For action=details" },
+                    "result_ref": { "type": "string", "description": "For action=details" },
+                    "options_ref": { "type": "string", "description": "For action=availability" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "muse_avatar",
+            "description": "Whether this account may use the Muse Charm avatar assets.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
@@ -780,7 +810,51 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
         }
         "muse_ping" => Ok(pretty(client.ping().await?)),
         "muse_model" => Ok(pretty(client.model().await?)),
-        "muse_peers" => Ok(pretty(client.peers().await?)),
+        "muse_peers" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            match action {
+                "list" => Ok(pretty(client.peers().await?)),
+                "inbox" => Ok(pretty(client.peers_inbox().await?)),
+                "invites" => Ok(pretty(client.peers_invites().await?)),
+                "clip" => {
+                    let muse_id = required_str(&args, "muse_id")?;
+                    let clip_id = required_str(&args, "clip_id")?;
+                    if !args
+                        .get("confirm")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        return Err(anyhow!(
+                            "action=clip changes the peer relationship; pass confirm=true to send it"
+                        ));
+                    }
+                    Ok(pretty(client.peer_pair_clip(&muse_id, &clip_id).await?))
+                }
+                other => Err(anyhow!("unknown peers action: {other}")),
+            }
+        }
+        "muse_experiences" => {
+            let action = required_str(&args, "action")?;
+            match action.as_str() {
+                "search" => {
+                    let query = required_str(&args, "query")?;
+                    Ok(pretty(client.experiences_search(&query).await?))
+                }
+                "details" => {
+                    let search_ref = required_str(&args, "search_ref")?;
+                    let result_ref = required_str(&args, "result_ref")?;
+                    Ok(pretty(
+                        client.experiences_details(&search_ref, &result_ref).await?,
+                    ))
+                }
+                "availability" => {
+                    let options_ref = required_str(&args, "options_ref")?;
+                    Ok(pretty(client.experiences_availability(&options_ref).await?))
+                }
+                other => Err(anyhow!("unknown experiences action: {other}")),
+            }
+        }
+        "muse_avatar" => Ok(pretty(client.avatar_eligibility().await?)),
         "muse_sessions" => Ok(pretty(client.sessions().await?)),
         "muse_history" => {
             let session_id = args.get("session_id").and_then(Value::as_str);

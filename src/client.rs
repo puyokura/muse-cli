@@ -1130,6 +1130,56 @@ impl MuseClient {
         self.rpc("GET", "/api/peers", None).await
     }
 
+    pub async fn peers_inbox(&self) -> Result<Value> {
+        self.rpc("GET", "/api/peers/inbox", None).await
+    }
+
+    pub async fn peers_invites(&self) -> Result<Value> {
+        self.rpc("GET", "/api/peers/invites", None).await
+    }
+
+    /// Send a clip to a peer. This changes a relationship, so the caller must
+    /// have confirmed it before this is reached.
+    pub async fn peer_pair_clip(&self, muse_id: &str, clip_id: &str) -> Result<Value> {
+        let path = format!(
+            "/api/peers/{}/pair-clip/{}",
+            urlencode_path(muse_id),
+            urlencode_path(clip_id)
+        );
+        self.rpc("POST", &path, Some(json!({}))).await
+    }
+
+    /// Destination search. The result refs are what `experiences details` and
+    /// `experiences availability` take, so this is the entry point of the flow.
+    pub async fn experiences_search(&self, query: &str) -> Result<Value> {
+        let path = format!("/api/search/destinations?query={}", urlencode_query(query));
+        self.rpc("GET", &path, None).await
+    }
+
+    /// Details for one search result. The route rejects either reference on its
+    /// own, so both are required: the search it belongs to, and the result.
+    pub async fn experiences_details(&self, search_ref: &str, result_ref: &str) -> Result<Value> {
+        let path = format!(
+            "/api/experiences/details?search_ref={}&result_ref={}",
+            urlencode_query(search_ref),
+            urlencode_query(result_ref)
+        );
+        self.rpc("GET", &path, None).await
+    }
+
+    pub async fn experiences_availability(&self, options_ref: &str) -> Result<Value> {
+        let path = format!(
+            "/api/experiences/availability?options_ref={}",
+            urlencode_query(options_ref)
+        );
+        self.rpc("GET", &path, None).await
+    }
+
+    /// Whether this account may use the Muse Charm avatar assets.
+    pub async fn avatar_eligibility(&self) -> Result<Value> {
+        self.rpc("GET", "/api/avatar/asset-eligibility", None).await
+    }
+
     pub async fn sessions(&self) -> Result<Value> {
         self.rpc("GET", "/api/session/list", None).await
     }
@@ -1754,6 +1804,12 @@ fn urlencode_path(path: &str) -> String {
         }
     }
     out
+}
+
+/// Query-string encoding. `urlencode_path` deliberately keeps `/` for path
+/// segments; a query value must not, so this one encodes it.
+fn urlencode_query(value: &str) -> String {
+    urlencode_path(value).replace('/', "%2F")
 }
 
 pub fn base64_encode(data: &[u8]) -> String {

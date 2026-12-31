@@ -107,6 +107,8 @@ async fn run() -> Result<()> {
         "ping" => cmd_ping(&client).await,
         "model" => cmd_model(&client).await,
         "peers" => cmd_peers(&client, &args).await,
+        "experiences" => cmd_experiences(&client, &args).await,
+        "avatar" => cmd_avatar(&client, &args).await,
         "threads" => cmd_threads(&client, &args).await,
         "thread" => cmd_thread(&client, &args).await,
         "chat" | "ask" => cmd_chat(&client, &args).await,
@@ -143,7 +145,9 @@ const GLOBAL_FLAGS: [&str; 3] = ["state", "thread", "session"];
 /// wrong conversation returned as if it were the right one is not.
 fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
     let known: &[&str] = match command {
-        "status" | "ping" | "model" | "peers" | "logout" | "tools" => &["json"],
+        "status" | "ping" | "model" | "avatar" | "logout" | "tools" => &["json"],
+        "peers" => &["json", "confirm"],
+        "experiences" => &["json"],
         "login" => &["start", "finish", "region"],
         "threads" => &["all", "json"],
         "thread" => &["confirm", "json"],
@@ -251,7 +255,7 @@ WORKSPACE FILES (direct gateway file API)
   muse fs library [--preset recents|media|artifacts]
 
 ACCOUNT
-  muse status | ping | model | peers | settings read
+  muse status | ping | model | peers | avatar | settings read
   muse settings set-voice <voice-id>
   muse goals list|get|create|update|delete
   muse web <METHOD> /api/... [--json JSON] [--json-file F] [--csrf]
@@ -463,12 +467,76 @@ async fn cmd_model(client: &Arc<MuseClient>) -> Result<()> {
 }
 
 async fn cmd_peers(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
-    let value = client.peers().await?;
-    if args.has("json") {
-        println!("{}", cli::render(&value));
-    } else {
-        println!("{}", peers::render_table(&value));
+    let action = args.positional_opt(1).unwrap_or_else(|| "list".to_string());
+    match action.as_str() {
+        "list" | "ls" => {
+            let value = client.peers().await?;
+            if args.has("json") {
+                println!("{}", cli::render(&value));
+            } else {
+                println!("{}", peers::render_table(&value));
+            }
+        }
+        "inbox" => {
+            let value = client.peers_inbox().await?;
+            if args.has("json") {
+                println!("{}", cli::render(&value));
+            } else {
+                println!("{}", peers::render_inbox(&value));
+            }
+        }
+        "invites" => {
+            let value = client.peers_invites().await?;
+            if args.has("json") {
+                println!("{}", cli::render(&value));
+            } else {
+                println!("{}", peers::render_invites(&value));
+            }
+        }
+        "clip" => {
+            let muse_id = args.positional(2, "muse_id")?;
+            let clip_id = args.positional(3, "clip_id")?;
+            if !args.has("confirm") {
+                bail!("sending a clip changes the peer relationship; add --confirm to send it");
+            }
+            println!(
+                "{}",
+                cli::render(&client.peer_pair_clip(&muse_id, &clip_id).await?)
+            );
+        }
+        other => bail!("unknown peers action `{other}`; expected list, inbox, invites or clip"),
     }
+    Ok(())
+}
+
+async fn cmd_experiences(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
+    let action = args.positional(1, "search|details|availability")?;
+    let value = match action.as_str() {
+        "search" => {
+            let query = args
+                .rest_joined(2)
+                .ok_or_else(|| anyhow!("muse experiences search needs a query"))?;
+            client.experiences_search(&query).await?
+        }
+        "details" => {
+            let search_ref = args.positional(2, "search_ref")?;
+            let result_ref = args.positional(3, "result_ref")?;
+            client.experiences_details(&search_ref, &result_ref).await?
+        }
+        "availability" => {
+            let options_ref = args.positional(2, "options_ref")?;
+            client.experiences_availability(&options_ref).await?
+        }
+        other => {
+            bail!("unknown experiences action `{other}`; expected search, details or availability")
+        }
+    };
+    println!("{}", cli::render(&value));
+    Ok(())
+}
+
+async fn cmd_avatar(client: &Arc<MuseClient>, _args: &Args) -> Result<()> {
+    println!("{}", cli::render(&client.avatar_eligibility().await?));
     Ok(())
 }
 

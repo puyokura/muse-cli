@@ -137,6 +137,36 @@ pub fn render_table(value: &Value) -> String {
 }
 
 #[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn invites_report_their_state() {
+        let value = json!({ "invites": [
+            { "kind": "connection", "offered_preset": "restricted", "recipient_name": "Ann" },
+            { "kind": "connection", "offered_preset": "restricted", "revoked_at_ms": 5 },
+            { "kind": "connection", "offered_preset": "restricted", "claimed_at_ms": 7 }
+        ]});
+        let text = render_invites(&value);
+        assert!(text.contains("open"), "{text}");
+        assert!(text.contains("revoked"), "{text}");
+        assert!(text.contains("claimed"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_inbox_says_so() {
+        assert_eq!(render_inbox(&json!({"items": []})), "no pending requests");
+    }
+
+    #[test]
+    fn inbox_falls_back_to_json_when_it_is_not_a_list() {
+        let text = render_inbox(&json!({"ok": true}));
+        assert!(text.contains("\"ok\""), "{text}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -176,4 +206,72 @@ mod tests {
         let rendered = render_table(&value);
         assert!(rendered.contains("\"ok\""), "{rendered}");
     }
+}
+
+/// Invites this Muse has issued: who was offered, which preset, and whether it
+/// is still open. Revoked and expired invites stay in the list, so the state is
+/// printed rather than filtered.
+pub fn render_invites(value: &Value) -> String {
+    let Some(invites) = value
+        .get("invites")
+        .and_then(Value::as_array)
+        .or_else(|| entries(value))
+    else {
+        return crate::cli::render(value);
+    };
+    if invites.is_empty() {
+        return "no invites".to_string();
+    }
+    let mut out = format!(
+        "{:<20}  {:<12}  {:<10}  {}\n",
+        "kind", "preset", "state", "recipient"
+    );
+    for entry in invites.iter().filter(|entry| entry.is_object()) {
+        let kind = text(entry, &["kind"]).unwrap_or("-");
+        let preset = text(entry, &["offered_preset", "offeredPreset"]).unwrap_or("-");
+        let recipient = text(
+            entry,
+            &["recipient_name", "recipient_account", "recipient_ref"],
+        )
+        .unwrap_or("-");
+        let state = if entry.get("revoked_at_ms").and_then(Value::as_i64).is_some() {
+            "revoked"
+        } else if entry.get("claimed_at_ms").and_then(Value::as_i64).is_some() {
+            "claimed"
+        } else {
+            "open"
+        };
+        out.push_str(&format!(
+            "{}  {}  {}  {}\n",
+            pad(kind, 20),
+            pad(preset, 12),
+            pad(state, 10),
+            recipient
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+/// Requests waiting for an answer. The envelope is `items`, and each entry
+/// carries the asking Muse and what it wants.
+pub fn render_inbox(value: &Value) -> String {
+    let Some(items) = entries(value) else {
+        return crate::cli::render(value);
+    };
+    if items.is_empty() {
+        return "no pending requests".to_string();
+    }
+    let mut out = format!("{:<28}  {:<12}  {}\n", "peer", "kind", "detail");
+    for entry in items.iter().filter(|entry| entry.is_object()) {
+        let who = label(entry);
+        let kind = text(entry, &["kind", "type"]).unwrap_or("-");
+        let detail = text(entry, &["message", "snippet", "label"]).unwrap_or("");
+        out.push_str(&format!(
+            "{}  {}  {}\n",
+            pad(&who, 28),
+            pad(kind, 12),
+            detail
+        ));
+    }
+    out.trim_end().to_string()
 }
