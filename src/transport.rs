@@ -3,6 +3,7 @@
 //! One WebSocket carries every RPC. Each request allocates a `stream_id`; the
 //! reader task decrypts frames and routes them to the owning stream's channel.
 
+use crate::exit;
 use crate::noise::CipherState;
 use crate::wire::{
     decode_service_frame, decode_service_response, encode_service_frame_request,
@@ -30,11 +31,11 @@ impl RpcResponse {
         if self.body.is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_slice(&self.body).with_context(|| {
-            format!(
-                "Hatch RPC returned a non-JSON body ({} bytes)",
+        serde_json::from_slice(&self.body).map_err(|err| {
+            exit::api(format!(
+                "Hatch RPC returned a non-JSON body ({} bytes): {err}",
                 self.body.len()
-            )
+            ))
         })
     }
 
@@ -58,11 +59,14 @@ impl RpcResponse {
 
     pub fn ensure_ok(self) -> Result<Self> {
         if self.status >= 400 {
-            bail!(
-                "Hatch RPC returned HTTP {}: {}",
+            return Err(exit::http_status(
                 self.status,
-                truncate(&self.text(), 600)
-            );
+                format!(
+                    "Hatch RPC returned HTTP {}: {}",
+                    self.status,
+                    truncate(&self.text(), 600)
+                ),
+            ));
         }
         Ok(self)
     }
@@ -312,6 +316,15 @@ async fn dial_websocket(
 
 impl HatchConnection {
     pub async fn connect(ws_url: &str, locale: &str) -> Result<Self> {
+        // Everything that can fail here is connectivity or the Noise/WebSocket
+        // handshake. Keeping the classification at the boundary avoids tagging
+        // every dial, proxy, and handshake error separately.
+        Self::connect_inner(ws_url, locale)
+            .await
+            .map_err(|err| exit::network(format!("{err:#}")))
+    }
+
+    async fn connect_inner(ws_url: &str, locale: &str) -> Result<Self> {
         let locator = redact_url(ws_url);
         let (stream, _) = dial_websocket(ws_url)
             .await
@@ -484,7 +497,9 @@ impl HatchConnection {
         // until the block ends, and the block below takes `streams`.
         let closed_reason = { self.closed.lock().await.clone() };
         if let Some(reason) = closed_reason {
-            bail!("Hatch connection is closed: {reason}");
+            return Err(exit::network(format!(
+                "Hatch connection is closed: {reason}"
+            )));
         }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
         let request = ApplicationRequest {
@@ -505,11 +520,16 @@ impl HatchConnection {
         let closed_now = { self.closed.lock().await.clone() };
         if let Some(reason) = closed_now {
             self.streams.lock().await.remove(&stream_id);
-            bail!("Hatch connection is closed: {reason}");
+            return Err(exit::network(format!(
+                "Hatch connection is closed: {reason}"
+            )));
         }
         if self.tx_frames.send(envelope).is_err() {
             self.streams.lock().await.remove(&stream_id);
-            bail!("Hatch writer task is not running ({})", self.locator);
+            return Err(exit::network(format!(
+                "Hatch writer task is not running ({})",
+                self.locator
+            )));
         }
         Ok((stream_id, receiver))
     }
@@ -546,20 +566,21 @@ impl HatchConnection {
             let mut headers = Vec::new();
             let mut chunks: Vec<u8> = Vec::new();
             loop {
-                let incoming = receiver
-                    .recv()
-                    .await
-                    .ok_or_else(|| anyhow!("Hatch stream {stream_id} ended without a response"))?;
+                let incoming = receiver.recv().await.ok_or_else(|| {
+                    exit::network(format!("Hatch stream {stream_id} ended without a response"))
+                })?;
                 match incoming {
                     Incoming::Closed(reason) => {
-                        bail!(
+                        return Err(exit::network(format!(
                             "Hatch connection closed during {method} {path}: {}",
                             reason.unwrap_or_else(|| "unknown".to_string())
-                        )
+                        )));
                     }
                     Incoming::Frame(frame) => match frame.payload {
                         FramePayload::Reset { code, reason } => {
-                            bail!("Hatch stream reset (code {code}): {reason}")
+                            return Err(exit::network(format!(
+                                "Hatch stream reset (code {code}): {reason}"
+                            )));
                         }
                         FramePayload::Response(response) => {
                             let ApplicationResponse {
@@ -609,18 +630,18 @@ impl HatchConnection {
                     matches!(*last, Some(at) if at >= started)
                 };
                 if busy {
-                    bail!(
+                    return Err(exit::network(format!(
                         "Hatch RPC {method} {path} timed out after {}; the socket is \
                          still carrying other traffic, so this route is slow rather than dead",
                         describe_timeout(timeout)
-                    )
+                    )));
                 }
                 self.close().await;
-                bail!(
+                Err(exit::network(format!(
                     "Hatch RPC {method} {path} timed out after {}; the connection was \
                      discarded so the next call reconnects",
                     describe_timeout(timeout)
-                )
+                )))
             }
         }
     }
@@ -651,10 +672,10 @@ impl HatchConnection {
                 Ok(None) => {
                     self.streams.lock().await.remove(&stream_id);
                     self.close().await;
-                    bail!(
+                    return Err(exit::network(format!(
                         "Hatch stream {path} ended without a terminal frame; the connection \
                          was discarded"
-                    )
+                    )));
                 }
                 Ok(Some(incoming)) => incoming,
                 Err(_) => {
@@ -664,21 +685,21 @@ impl HatchConnection {
                     // polling turn on a socket that never answers again.
                     self.streams.lock().await.remove(&stream_id);
                     self.close().await;
-                    bail!(
+                    return Err(exit::network(format!(
                         "Hatch stream {path} went silent for {:.0}s; the connection was \
                          discarded so the next call reconnects",
                         idle_timeout.as_secs_f64()
-                    )
+                    )));
                 }
             };
             match incoming {
                 Incoming::Closed(reason) => {
                     if events.is_empty() {
                         self.streams.lock().await.remove(&stream_id);
-                        bail!(
+                        return Err(exit::network(format!(
                             "Hatch stream closed before any event: {}",
                             reason.unwrap_or_else(|| "unknown".to_string())
-                        );
+                        )));
                     }
                     break;
                 }
@@ -687,16 +708,21 @@ impl HatchConnection {
                     match frame.payload {
                         FramePayload::Reset { code, reason } => {
                             self.streams.lock().await.remove(&stream_id);
-                            bail!("Hatch stream reset (code {code}): {reason}")
+                            return Err(exit::network(format!(
+                                "Hatch stream reset (code {code}): {reason}"
+                            )));
                         }
                         FramePayload::Response(response) => {
                             if response.status >= 400 {
                                 self.streams.lock().await.remove(&stream_id);
-                                bail!(
-                                    "Hatch stream returned HTTP {}: {}",
+                                return Err(exit::http_status(
                                     response.status,
-                                    truncate(&String::from_utf8_lossy(&response.body), 400)
-                                );
+                                    format!(
+                                        "Hatch stream returned HTTP {}: {}",
+                                        response.status,
+                                        truncate(&String::from_utf8_lossy(&response.body), 400)
+                                    ),
+                                ));
                             }
                             buffer.extend_from_slice(&response.body);
                             ended = response.end_body;

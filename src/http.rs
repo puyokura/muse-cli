@@ -14,7 +14,8 @@
 //! POST /api/hatch/token               -> 200 { token, notary_token } admission credentials
 //! ```
 
-use anyhow::{anyhow, bail, Context, Result};
+use crate::exit;
+use anyhow::{bail, Context, Result};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER,
@@ -85,14 +86,15 @@ impl SessionState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let raw = serde_json::to_string_pretty(self)?;
+        let raw = serde_json::to_string_pretty(self)
+            .map_err(|err| exit::local(format!("cannot serialize session: {err}")))?;
         // Write to a sibling temp file and rename: an interrupted write must not
         // leave a half-serialized session, and the temp file is created with
         // restrictive permissions before any credential bytes land in it.
         let temp = path.with_extension("json.tmp");
         write_private(&temp, &raw)?;
         std::fs::rename(&temp, path)
-            .map_err(|err| anyhow!("cannot replace {}: {err}", path.display()))?;
+            .map_err(|err| exit::local(format!("cannot replace {}: {err}", path.display())))?;
         Ok(())
     }
 }
@@ -199,7 +201,8 @@ impl MuseHttp {
             .user_agent(USER_AGENT)
             .gzip(true)
             .timeout(std::time::Duration::from_secs(60))
-            .build()?;
+            .build()
+            .map_err(|err| exit::local(format!("cannot build the HTTP client: {err}")))?;
         Ok(Self {
             client,
             jar,
@@ -253,10 +256,13 @@ impl MuseHttp {
             .await
             .context("muse.ai bootstrap navigation failed")?;
         if !response.status().is_success() {
-            bail!(
-                "muse.ai bootstrap navigation returned HTTP {}",
-                response.status()
-            );
+            return Err(exit::http_status(
+                response.status().as_u16() as u32,
+                format!(
+                    "muse.ai bootstrap navigation returned HTTP {}",
+                    response.status()
+                ),
+            ));
         }
         self.persist_cookies();
         Ok(())
@@ -309,16 +315,19 @@ impl MuseHttp {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("{what} failed: HTTP {status}: {}", truncate(&text, 600));
+            return Err(exit::http_status(
+                status.as_u16() as u32,
+                format!("{what} failed: HTTP {status}: {}", truncate(&text, 600)),
+            ));
         }
         if text.trim().is_empty() {
             return Ok(json!({}));
         }
         serde_json::from_str(&text).map_err(|err| {
-            anyhow!(
+            exit::api(format!(
                 "{what} returned non-JSON payload ({err}): {}",
                 truncate(&text, 400)
-            )
+            ))
         })
     }
 
@@ -338,7 +347,7 @@ impl MuseHttp {
             .and_then(Value::as_str)
             .map(str::to_string);
         if self.csrf_token.is_none() {
-            bail!("muse auth restart did not return a csrf_token");
+            return Err(exit::api("muse auth restart did not return a csrf_token"));
         }
         self.persist_cookies();
         self.persist_flow();
@@ -439,12 +448,15 @@ impl MuseHttp {
             .send()
             .await?;
         if !response.status().is_success() {
-            bail!("muse.ai bootstrap page returned HTTP {}", response.status());
+            return Err(exit::http_status(
+                response.status().as_u16() as u32,
+                format!("muse.ai bootstrap page returned HTTP {}", response.status()),
+            ));
         }
         let text = response.text().await?;
         self.persist_cookies();
         let gateway = find_json_string(&text, "gatewayUrl").ok_or_else(|| {
-            anyhow!("bootstrap page did not expose gatewayUrl (is the session valid?)")
+            exit::auth("bootstrap page did not expose gatewayUrl (is the session valid?)")
         })?;
         Ok(Bootstrap {
             gateway_url: gateway,
@@ -478,7 +490,9 @@ impl MuseHttp {
             next.notary = Some(notary.to_string());
         }
         if next.admission.is_empty() {
-            bail!("hatch admission credential is missing from both bootstrap and token response");
+            return Err(exit::auth(
+                "hatch admission credential is missing from both bootstrap and token response",
+            ));
         }
         self.state.hatch_credential = Some(value);
         let _ = self.state.save(&self.state_path);
@@ -518,7 +532,9 @@ impl MuseHttp {
     /// 400 "Invalid vm_id".
     pub async fn wake_vm(&mut self, vm_id: &str) -> Result<Value> {
         if vm_id.trim().is_empty() {
-            bail!("cannot wake the VM: the bootstrap exposed no vm_id");
+            return Err(exit::api(
+                "cannot wake the VM: the bootstrap exposed no vm_id",
+            ));
         }
         self.web_api(
             "POST",
@@ -543,7 +559,9 @@ impl MuseHttp {
             bail!("API path must start with '/'; got {path}");
         }
         if csrf && self.csrf_token.is_none() {
-            bail!("no CSRF token cached; run muse_login_start first or set use_csrf=false");
+            return Err(exit::auth(
+                "no CSRF token cached; run muse_login_start first or set use_csrf=false",
+            ));
         }
         let url = format!("{MUSE_BASE}{path}");
         let mut headers = if csrf {
@@ -582,7 +600,7 @@ impl MuseHttp {
 
     async fn stefi(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         let token = self.state.abra_token.as_deref().ok_or_else(|| {
-            anyhow!("no abra access token cached; run muse_login_verify or muse_status first")
+            exit::auth("no abra access token cached; run muse_login_verify or muse_status first")
         })?;
         let url = format!("{HATCH_API}{path}");
         let mut request = match method {

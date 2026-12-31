@@ -6,6 +6,8 @@
 //! came back, including the case where the server refuses the command — a
 //! refusal is a result, not a reason to retry with a different spelling.
 
+use serde_json::{json, Value};
+
 /// One documented command.
 pub struct Command {
     pub name: &'static str,
@@ -90,6 +92,21 @@ pub fn list_text() -> String {
     lines.join("\n")
 }
 
+/// The same list as structured data for `--json`.
+pub fn list_json() -> Value {
+    json!({
+        "commands": COMMANDS
+            .iter()
+            .map(|command| json!({
+                "name": command.name,
+                "scope": command.scope,
+                "description": command.description,
+                "argument": command.argument,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// Find a documented command by name, accepting it with or without the slash.
 pub fn find(name: &str) -> Option<&'static Command> {
     let normalised = if name.starts_with('/') {
@@ -151,6 +168,21 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), COMMANDS.len(), "duplicate command name");
+    }
+
+    #[test]
+    fn json_list_matches_the_text_list() {
+        let value = list_json();
+        let commands = value["commands"].as_array().expect("commands array");
+        assert_eq!(commands.len(), COMMANDS.len());
+        assert_eq!(commands[0]["name"], json!("/status"));
+        assert_eq!(commands[0]["scope"], json!("Session"));
+        assert_eq!(commands[0]["argument"], Value::Null);
+        let usage = commands
+            .iter()
+            .find(|entry| entry["name"] == json!("/usage"))
+            .expect("/usage");
+        assert_eq!(usage["argument"], json!("on|off"));
     }
 
     #[test]

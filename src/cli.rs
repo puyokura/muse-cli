@@ -6,13 +6,14 @@
 //!
 //! Encoding note: values arrive through `argv`, which Windows passes as UTF-16
 //! and Rust decodes losslessly. Piping JSON through stdin is only used when the
-//! caller explicitly writes `--json -`, because Windows PowerShell 5.1 defaults
+//! caller explicitly writes `--body -`, because Windows PowerShell 5.1 defaults
 //! `$OutputEncoding` to us-ascii and silently replaces non-ASCII with `?` on the
 //! way into a native process.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::Read;
 
 /// Parsed command line: positionals plus flags.
 /// Switches that never take a value.
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 /// with a value) by shape alone, so this list is authoritative. Without it,
 /// `muse chat --no-wait "prompt"` consumed the prompt as the value of
 /// `--no-wait` and the command then reported "needs a prompt".
-const BOOLEAN_SWITCHES: [&str; 13] = [
+const BOOLEAN_SWITCHES: [&str; 14] = [
     "confirm",
     "csrf",
     "follow",
@@ -32,6 +33,7 @@ const BOOLEAN_SWITCHES: [&str; 13] = [
     "base64",
     "help",
     "json-stdin",
+    "stdin",
     "verbose",
     "pending-only",
     "dry-run",
@@ -62,6 +64,12 @@ impl Args {
                 }
                 // `--flag=value` form.
                 if let Some((name, value)) = rest.split_once('=') {
+                    if name == "json" {
+                        bail!(
+                            "`--json` is an output switch and takes no value; use `--body` \
+                             for a JSON request body"
+                        );
+                    }
                     flags
                         .entry(name.to_string())
                         .or_default()
@@ -164,6 +172,38 @@ impl Args {
     }
 }
 
+/// Return the prompt for `chat`/`ask`/`relay`.
+///
+/// A positional prompt is joined exactly as before. With `--stdin`, the whole
+/// of stdin becomes the prompt and trailing CR/LF is removed, so `echo prompt |
+/// muse chat --stdin` sends `prompt` rather than `prompt\n`. Giving both is
+/// refused instead of silently picking one.
+pub fn prompt_from_args(args: &Args, command: &str) -> Result<String> {
+    let mut stdin = std::io::stdin().lock();
+    prompt_from_reader(args, command, &mut stdin)
+}
+
+pub(crate) fn prompt_from_reader<R: Read>(
+    args: &Args,
+    command: &str,
+    reader: &mut R,
+) -> Result<String> {
+    let positional = args.rest_joined(1).filter(|text| !text.trim().is_empty());
+    if !args.has("stdin") {
+        return positional.ok_or_else(|| anyhow!("muse {command} needs a prompt"));
+    }
+    if positional.is_some() {
+        bail!("use either a prompt argument or --stdin, not both");
+    }
+    let mut buffer = String::new();
+    reader.read_to_string(&mut buffer)?;
+    let text = buffer.trim_end_matches(['\r', '\n']).to_string();
+    if text.trim().is_empty() {
+        bail!("muse {command} needs a prompt");
+    }
+    Ok(text)
+}
+
 /// Pretty-print a JSON value, keeping field order stable for diffs.
 pub fn render(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
@@ -258,5 +298,41 @@ mod tests {
     fn ellipsis_flattens_newlines() {
         assert_eq!(ellipsis("a\nb", 10), "a b");
         assert!(ellipsis("abcdefghij", 5).ends_with('…'));
+    }
+
+    #[test]
+    fn stdin_prompt_reads_the_whole_input_and_drops_trailing_newlines() {
+        let parsed = args(&["chat", "--stdin"]);
+        let mut input = b"line one\nline two\n".as_slice();
+        let prompt = prompt_from_reader(&parsed, "chat", &mut input).expect("prompt");
+        assert_eq!(prompt, "line one\nline two");
+    }
+
+    #[test]
+    fn a_positional_prompt_and_stdin_are_refused_together() {
+        let parsed = args(&["relay", "--stdin", "hello"]);
+        let mut input = b"other".as_slice();
+        let err = prompt_from_reader(&parsed, "relay", &mut input).expect_err("conflict");
+        assert!(err
+            .to_string()
+            .contains("either a prompt argument or --stdin"));
+        assert_eq!(parsed.rest_joined(1).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn empty_stdin_is_not_sent_as_a_prompt() {
+        let parsed = args(&["chat", "--stdin"]);
+        let mut input = b"\r\n".as_slice();
+        let err = prompt_from_reader(&parsed, "chat", &mut input).expect_err("empty");
+        assert!(err.to_string().contains("needs a prompt"));
+    }
+
+    #[test]
+    fn json_takes_no_value_because_it_is_the_output_switch() {
+        let owned = vec!["rpc".to_string(), "--json={\"a\":1}".to_string()];
+        let err = Args::parse(&owned)
+            .err()
+            .expect("output switch should be refused");
+        assert!(err.to_string().contains("--body"));
     }
 }

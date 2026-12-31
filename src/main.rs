@@ -11,6 +11,7 @@
 mod cli;
 mod client;
 mod doctor;
+mod exit;
 mod http;
 mod mcp;
 mod noise;
@@ -34,7 +35,7 @@ use std::time::Duration;
 
 const DEFAULT_REPLY_TIMEOUT: u64 = 180;
 
-fn main() -> Result<()> {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("MUSE_MCP_LOG")
@@ -43,16 +44,48 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let json_output = exit::wants_json(&raw);
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("failed to start the async runtime")?;
-    runtime.block_on(run())
+        .context("failed to start the async runtime")
+        .map_err(|err| exit::local(format!("{err:#}")))
+        .and_then(|runtime| runtime.block_on(run(raw)));
+
+    match result {
+        Ok(()) => {
+            flush_streams();
+            std::process::exit(exit::EXIT_OK);
+        }
+        Err(err) => {
+            if let Some(code) = exit::silent_code(&err) {
+                flush_streams();
+                std::process::exit(code);
+            }
+            let kind = exit::classify(&err);
+            if json_output {
+                eprintln!(
+                    "{}",
+                    cli::render(&exit::error_json(kind, format!("{err:#}")))
+                );
+            } else {
+                eprintln!("Error: {err:?}");
+            }
+            flush_streams();
+            std::process::exit(kind.exit_code());
+        }
+    }
 }
 
-async fn run() -> Result<()> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+/// `process::exit` skips destructors, so flush the handles explicitly.
+fn flush_streams() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
 
+async fn run(raw: Vec<String>) -> Result<()> {
     // `--state` is global: pull it out before command parsing.
     let mut state_path = http::default_state_path();
     // Remember that the flag was used, not just where it pointed: the doctor
@@ -81,16 +114,40 @@ async fn run() -> Result<()> {
         index += 1;
     }
 
-    if filtered.is_empty()
-        || filtered[0] == "help"
-        || filtered[0] == "--help"
-        || filtered[0] == "-h"
-    {
-        print_help();
+    // `--json` is global, so accept it before the special help/version
+    // commands too: `muse --json version` must behave like `muse version --json`.
+    let mut head = 0usize;
+    while matches!(filtered.get(head).map(String::as_str), Some("--json")) {
+        head += 1;
+    }
+    let head_command = filtered.get(head).map(String::as_str);
+    if head == filtered.len() || matches!(head_command, Some("help" | "--help" | "-h")) {
+        if exit::wants_json(&filtered) {
+            println!(
+                "{}",
+                cli::render(&json!({
+                    "name": "muse",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "help": help_text(),
+                }))
+            );
+        } else {
+            print!("{}", help_text());
+        }
         return Ok(());
     }
-    if filtered[0] == "version" || filtered[0] == "--version" || filtered[0] == "-V" {
-        println!("muse {}", env!("CARGO_PKG_VERSION"));
+    if matches!(head_command, Some("version" | "--version" | "-V")) {
+        if exit::wants_json(&filtered) {
+            println!(
+                "{}",
+                cli::render(&json!({
+                    "name": "muse",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }))
+            );
+        } else {
+            println!("muse {}", env!("CARGO_PKG_VERSION"));
+        }
         return Ok(());
     }
 
@@ -128,14 +185,14 @@ async fn run() -> Result<()> {
         "service" => cmd_service(&client, &args).await,
         "approvals" => cmd_approvals(&client, &args).await,
         "web" => cmd_web(&client, &args).await,
-        "tools" => print_tools(),
+        "tools" => print_tools(&args),
         "call" => cmd_call(&client, &args).await,
         other => bail!("unknown command `{other}`; run `muse help`"),
     }
 }
 
 /// Flags every command understands.
-const GLOBAL_FLAGS: [&str; 3] = ["state", "thread", "session"];
+const GLOBAL_FLAGS: [&str; 4] = ["json", "state", "thread", "session"];
 
 /// Refuse a flag the chosen command does not read.
 ///
@@ -145,18 +202,18 @@ const GLOBAL_FLAGS: [&str; 3] = ["state", "thread", "session"];
 /// wrong conversation returned as if it were the right one is not.
 fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
     let known: &[&str] = match command {
-        "status" | "ping" | "model" | "avatar" | "logout" | "tools" => &["json"],
-        "peers" => &["json", "confirm"],
-        "experiences" => &["json"],
+        "status" | "ping" | "model" | "avatar" | "logout" | "tools" => &[],
+        "peers" => &["confirm"],
+        "experiences" => &[],
         "login" => &["start", "finish", "region"],
-        "threads" => &["all", "json"],
-        "thread" => &["confirm", "json"],
-        "chat" | "ask" => &["no-wait", "image", "file", "timeout", "json"],
-        "doctor" => &["live", "json"],
+        "threads" => &["all"],
+        "thread" => &["confirm"],
+        "chat" | "ask" => &["no-wait", "image", "file", "timeout", "stdin"],
+        "doctor" => &["live"],
         "wake" => &[],
-        "quota" => &["json"],
-        "slash" => &["list", "json", "timeout"],
-        "usage" => &["json", "timeout"],
+        "quota" => &[],
+        "slash" => &["list", "timeout"],
+        "usage" => &["timeout"],
         "relay" => &[
             "muse-session",
             "dsh-session",
@@ -165,8 +222,9 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
             "file",
             "timeout",
             "poll",
+            "stdin",
         ],
-        "history" => &["limit", "follow", "interval", "until-idle", "count", "json"],
+        "history" => &["limit", "follow", "interval", "until-idle", "count"],
         "cancel" => &[],
         "fs" => &[
             "recursive",
@@ -177,12 +235,20 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
             "ext",
             "preset",
         ],
-        "goals" => &["json", "title", "summary", "description", "emoji"],
-        "settings" => &["json"],
-        "raw" => &["method", "out", "timeout", "json", "json-file", "set"],
-        "rpc" | "service" => &["json", "json-file", "set", "confirm"],
+        "goals" => &[
+            "all",
+            "title",
+            "summary",
+            "description",
+            "status",
+            "emoji",
+            "momentum",
+            "confirm",
+        ],
+        "settings" => &[],
+        "raw" => &["method", "out", "timeout", "body", "json-file", "set"],
+        "rpc" | "service" => &["body", "json-file", "set", "confirm"],
         "approvals" => &[
-            "json",
             "confirm",
             "limit",
             "verbose",
@@ -191,8 +257,8 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
             "subject",
             "dry-run",
         ],
-        "web" => &["csrf", "json", "json-file", "set"],
-        "call" => &["json", "json-file", "set"],
+        "web" => &["body", "csrf", "json-file", "set"],
+        "call" => &["body", "json-file", "set"],
         _ => return Ok(()),
     };
     for name in args.supplied() {
@@ -202,6 +268,7 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
         let mut all: Vec<&str> = GLOBAL_FLAGS.to_vec();
         all.extend_from_slice(known);
         all.sort();
+        all.dedup();
         bail!(
             "unknown flag `--{name}` for `muse {command}`; known flags: {}",
             all.join(", ")
@@ -210,8 +277,8 @@ fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn print_help() {
-    println!(
+fn help_text() -> String {
+    format!(
         "\
 muse {version} — Meta Muse (Hatch) CLI, with an MCP server mode
 
@@ -220,8 +287,10 @@ USAGE
 
 CHAT
   muse chat [prompt...]              Send a prompt and print the reply
+  muse chat --stdin [...]            Read the prompt from stdin
   muse chat --thread <name> [...]    Run inside a named sub-chat
   muse relay <prompt...>             Send with DSH<->Muse correlation headers
+  muse relay --stdin ...             Read the relay prompt from stdin
   muse chat --file <path> [...]      Attach a file (stored in the workspace)
   muse chat --image <path> [...]     Attach an image (viewed inline)
   muse doctor [--live] [--json]     Check state, auth, and the gateway
@@ -258,12 +327,12 @@ ACCOUNT
   muse status | ping | model | peers | avatar | settings read
   muse settings set-voice <voice-id>
   muse goals list|get|create|update|delete
-  muse web <METHOD> /api/... [--json JSON] [--json-file F] [--csrf]
+  muse web <METHOD> /api/... [--body JSON] [--json-file F] [--csrf]
 
 LOW LEVEL
-  muse rpc <METHOD> <path> [--json JSON] [--json-file F] [--confirm]
+  muse rpc <METHOD> <path> [--body JSON] [--json-file F] [--confirm]
   muse tools            List MCP tool names
-  muse call <tool> [--json JSON]
+  muse call <tool> [--body JSON]
   muse mcp              Serve MCP over stdio
   muse login <contact> [region]     Interactive OTP login
   muse login --start <contact>      Send OTP only
@@ -277,23 +346,34 @@ RELAY HEADERS
   variable must agree; a disagreement is refused rather than overridden.
   Values must be non-empty, <= 256 chars, and free of control characters.
 
-JSON INPUT
+REQUEST BODY JSON
   --set key=value        First choice: no quote characters, so no shell can
                          mangle it. Repeatable. true/false/null and integers
                          are typed; a,b,c becomes an array.
   --json-file PATH       Second choice: exact bytes from a file (UTF-8).
-  --json JSON            Only when the shell preserves quotes (bash, cmd).
-  --json -               Read UTF-8 JSON from stdin.
+  --body JSON            Only when the shell preserves quotes (bash, cmd).
+  --body -               Read UTF-8 JSON from stdin.
 
   Windows PowerShell 5.1 mangles both routes: it strips double quotes even
   inside single quotes before a native process sees the argument:
       single-quoted JSON  ->  quotes stripped, so the JSON is invalid
   and it defaults $OutputEncoding to us-ascii, which rewrites non-ASCII to '?'
-  on the way into a pipe. Use --set or --json-file there.
+  on the way into a pipe. Use --set or --json-file there. `--json` is the
+  output switch, not a JSON input flag.
 
 GLOBAL
+  --json         JSON to stdout; errors as JSON on stderr (all commands)
   --state PATH   Session file (default: OS config dir/muse-mcp/session.json)
   --thread NAME  Target a named sub-chat
+
+EXIT CODES
+  0 success   1 local I/O, state, or doctor fail   2 usage/validation
+  3 auth      4 API/remote error                   5 network/transport
+  6 partial/unknown outcome
+
+  With --json, an error is {{\"ok\":false,\"error\":{{\"code\":\"usage\",
+  \"message\":\"...\",\"exit_code\":2}}}} on stderr. Codes: local, usage, auth, api,
+  network, partial.
 
 ENVIRONMENT
   MUSE_MCP_STATE   Override the session file path (checked first)
@@ -301,11 +381,19 @@ ENVIRONMENT
   MUSE_MCP_LOG     tracing filter, e.g. muse_mcp=debug
 ",
         version = env!("CARGO_PKG_VERSION")
-    );
+    )
 }
 
-fn print_tools() -> Result<()> {
+fn print_tools(args: &Args) -> Result<()> {
     let tools = tools::definitions();
+    if args.has("json") {
+        let names: Vec<Value> = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").cloned())
+            .collect();
+        println!("{}", cli::render(&json!({ "tools": names })));
+        return Ok(());
+    }
     for tool in tools {
         if let Some(name) = tool.get("name").and_then(Value::as_str) {
             println!("{name}");
@@ -396,10 +484,12 @@ async fn cmd_login(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         let region = args.positional_opt(2).unwrap_or_else(|| "US".to_string());
         http.restart_login().await?;
         let sent = http.send_otp(&contact, &region).await?;
-        println!("{}", tools::render_public(&sent));
-        print!("Enter the code: ");
+        // Keep stdout machine-readable: the prompt belongs on stderr, and the
+        // final JSON includes the send result instead of printing a second
+        // document before the code is entered.
+        eprint!("Enter the code: ");
         use std::io::Write;
-        std::io::stdout().flush()?;
+        std::io::stderr().flush()?;
         let mut code = String::new();
         std::io::stdin().read_line(&mut code)?;
         let code = code.trim().to_string();
@@ -407,12 +497,14 @@ async fn cmd_login(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             bail!("no code entered");
         }
         http.confirm_otp(&code).await?;
-        http.save_account().await?;
+        let saved = http.save_account().await?;
         let check = http.auth_check().await?;
         println!(
             "{}",
             tools::render_public(&json!({
+                "sent": sent,
                 "signed_in": check.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                "save_account": saved,
                 "auth_check": check,
             }))
         );
@@ -739,7 +831,11 @@ fn chat_attachments(args: &Args) -> Result<(Vec<PathBuf>, client::AttachmentKind
 /// look like "unsupported" rather than "not investigated".
 async fn cmd_slash(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     if args.has("list") || args.positional_opt(1).is_none() {
-        println!("{}", slash::list_text());
+        if args.has("json") {
+            println!("{}", cli::render(&slash::list_json()));
+        } else {
+            println!("{}", slash::list_text());
+        }
         return Ok(());
     }
     let name = args.positional(1, "command")?;
@@ -812,10 +908,10 @@ async fn cmd_usage(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         .unwrap_or("")
         .to_string();
     if reply.trim().is_empty() {
-        bail!(
+        return Err(exit::api(format!(
             "/status returned no text; the counters are unavailable, so there is \
              nothing to report rather than zeroes"
-        );
+        )));
     }
     let status = usage::parse_status(&reply);
     let quota = {
@@ -864,10 +960,10 @@ async fn cmd_wake(client: &Arc<MuseClient>) -> Result<()> {
     let vm_id = bootstrap.vm_id();
     drop(http);
     if vm_id.trim().is_empty() {
-        bail!(
+        return Err(exit::api(format!(
             "the bootstrap exposed no vm_id, so there is nothing to wake; \
              `muse doctor --live` shows what the session resolved"
-        );
+        )));
     }
     let mut http = client.http_mut().await;
     let result = http.wake_vm(&vm_id).await;
@@ -901,17 +997,15 @@ async fn cmd_doctor(client: &Arc<MuseClient>, args: &Args, state_from_flag: bool
     }
     if report.failed() {
         // A non-zero exit is what a script checks; printing the reason above
-        // is for the human. Both are needed.
-        std::process::exit(1);
+        // is for the human. Both are needed, and the report is not repeated as
+        // an error object on stderr.
+        return Err(exit::silent(exit::EXIT_LOCAL));
     }
     Ok(())
 }
 
 async fn cmd_chat(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
-    let prompt = args
-        .rest_joined(1)
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| anyhow!("muse chat needs a prompt"))?;
+    let prompt = cli::prompt_from_args(args, "chat")?;
     let (session_id, name) = resolve_thread(client, args).await?;
     let (attachments, kind) = chat_attachments(args)?;
 
@@ -968,10 +1062,7 @@ async fn cmd_chat(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 /// `museSessionId`, `dshSessionId`, and `dshModel` (by flag or environment) and
 /// reports the triple back so the caller can log it against its own transcript.
 async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
-    let prompt = args
-        .rest_joined(1)
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| anyhow!("muse relay needs a prompt"))?;
+    let prompt = cli::prompt_from_args(args, "relay")?;
 
     let relay = relay_headers(args)?;
     // A named thread and an explicit destination must agree, or the block would
@@ -1248,7 +1339,7 @@ async fn cmd_fs(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                 }
             }
             std::fs::write(&local, &bytes)
-                .map_err(|err| anyhow!("cannot write {}: {err}", local.display()))?;
+                .map_err(|err| exit::local(format!("cannot write {}: {err}", local.display())))?;
             println!(
                 "{}",
                 cli::render(&json!({
@@ -1463,8 +1554,7 @@ async fn cmd_settings(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Read JSON from `--json`, `--json-file`, or `--json -`.
-/// Build the request body from `--set key=value`, `--json`, or `--json-file`.
+/// Build the request body from `--set key=value`, `--body`, or `--json-file`.
 ///
 /// `--set` exists because Windows PowerShell 5.1 strips double quotes even
 /// inside single quotes before handing the string to a native process:
@@ -1476,6 +1566,18 @@ async fn cmd_settings(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
 /// `--set` carries no quoting characters at all, so it survives every shell.
 fn json_argument(args: &Args) -> Result<Option<Value>> {
     let sets = args.flag_all("set");
+    if args.has("set") && sets.is_empty() {
+        bail!("--set expects key=value");
+    }
+    if args.has("body") && args.flag("body").is_none() {
+        bail!("--body requires a JSON value (or `-` to read stdin)");
+    }
+    if args.has("json-file") && args.flag("json-file").is_none() {
+        bail!("--json-file requires a path");
+    }
+    if args.flag("body").is_some() && args.flag("json-file").is_some() {
+        bail!("use either --body or --json-file, not both");
+    }
     if !sets.is_empty() {
         let mut map = serde_json::Map::new();
         for entry in sets {
@@ -1488,13 +1590,13 @@ fn json_argument(args: &Args) -> Result<Option<Value>> {
             }
             map.insert(key.to_string(), parse_scalar(raw.trim()));
         }
-        if args.flag("json").is_some() || args.flag("json-file").is_some() {
-            bail!("use either --set or --json/--json-file, not both");
+        if args.flag("body").is_some() || args.flag("json-file").is_some() {
+            bail!("use either --set or --body/--json-file, not both");
         }
         return Ok(Some(Value::Object(map)));
     }
 
-    if let Some(inline) = args.flag("json") {
+    if let Some(inline) = args.flag("body") {
         if inline == "-" {
             use std::io::Read;
             let mut buffer = String::new();
@@ -1507,13 +1609,13 @@ fn json_argument(args: &Args) -> Result<Option<Value>> {
             ));
         }
         return Ok(Some(serde_json::from_str(inline).context(
-            "--json is not valid JSON (Windows PowerShell strips quotes; use --set key=value \
+            "--body is not valid JSON (Windows PowerShell strips quotes; use --set key=value \
              or --json-file instead)",
         )?));
     }
     if let Some(path) = args.flag("json-file") {
-        let raw =
-            std::fs::read_to_string(path).map_err(|err| anyhow!("cannot read {path}: {err}"))?;
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| exit::local(format!("cannot read {path}: {err}")))?;
         return Ok(Some(
             serde_json::from_str(&raw).context("file does not contain valid JSON")?,
         ));
@@ -1577,7 +1679,8 @@ async fn cmd_raw(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(&out, &bytes).map_err(|err| anyhow!("cannot write {}: {err}", out.display()))?;
+    std::fs::write(&out, &bytes)
+        .map_err(|err| exit::local(format!("cannot write {}: {err}", out.display())))?;
 
     // Report the content type we can infer rather than pretending to know what
     // the server meant it to be.
@@ -1722,8 +1825,9 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
                 .map(|id| json!({ "approval_id": id, "decision": decision }))
                 .collect();
             let result = client.decide_approvals(Value::Array(decisions)).await?;
-            println!("{}", cli::render(&decide_summary(&result)));
-            Ok(())
+            let summary = decide_summary(&result);
+            println!("{}", cli::render(&summary));
+            ensure_all_decided(&summary)
         }
         other => bail!("unknown approvals action {other}; expected list/show/decide"),
     }
@@ -2036,20 +2140,7 @@ async fn bulk_decide(client: &Arc<MuseClient>, args: &Args, rest: &[String]) -> 
         object.insert("dry_run".to_string(), json!(false));
     }
     println!("{}", cli::render(&summary));
-    let failed = summary.get("failed").and_then(Value::as_u64).unwrap_or(0);
-    if failed > 0 {
-        // The JSON is already on stdout; the exit code is what a script reads,
-        // and a partially applied batch is not success.
-        bail!(
-            "{failed} of {} approvals were not decided; the summary above lists which, and \
-             re-running would re-apply the ones that did succeed",
-            summary
-                .get("attempted")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-        );
-    }
-    Ok(())
+    ensure_all_decided(&summary)
 }
 
 /// One pending approval, reduced to what a bulk decision needs.
@@ -2237,6 +2328,25 @@ pub(crate) fn decide_summary(result: &Value) -> Value {
     })
 }
 
+/// A batch with any failed row is a partial outcome, not success.
+///
+/// The JSON summary is already on stdout; the exit status is what a script
+/// reads, and re-running would re-apply the rows that did succeed.
+fn ensure_all_decided(summary: &Value) -> Result<()> {
+    let failed = summary.get("failed").and_then(Value::as_u64).unwrap_or(0);
+    if failed == 0 {
+        return Ok(());
+    }
+    Err(exit::partial(format!(
+        "{failed} of {} approvals were not decided; the summary above lists which, and \
+         re-running would re-apply the ones that did succeed",
+        summary
+            .get("attempted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    )))
+}
+
 /// Call a route on a specific gateway service (`muse rpc` always uses the
 /// daemon).
 async fn cmd_service(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
@@ -2335,5 +2445,24 @@ mod approval_tests {
             small.len(),
             full.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_row_is_classified_as_partial() {
+        let summary = json!({ "attempted": 2, "decided": 1, "failed": 1 });
+        let err = ensure_all_decided(&summary).expect_err("one row failed");
+        assert_eq!(exit::classify(&err), exit::Kind::Partial);
+        assert!(err.to_string().contains("1 of 2 approvals"));
+    }
+
+    #[test]
+    fn a_fully_decided_batch_succeeds() {
+        let summary = json!({ "attempted": 2, "decided": 2, "failed": 0 });
+        assert!(ensure_all_decided(&summary).is_ok());
     }
 }

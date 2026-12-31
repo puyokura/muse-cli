@@ -4,6 +4,7 @@
 //! a second protocol layer.
 
 use crate::client::MuseClient;
+use crate::exit;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -561,10 +562,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let check = http.auth_check().await?;
             let ok = check.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if !ok {
-                bail!(
+                return Err(exit::auth(format!(
                     "Muse accepted the code but the session did not validate: {}",
                     pretty(check.clone())
-                );
+                )));
             }
             Ok(pretty(json!({
                 "signed_in": true,
@@ -1132,7 +1133,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                 }
             }
             std::fs::write(&target, &bytes)
-                .map_err(|err| anyhow!("cannot write {local}: {err}"))?;
+                .map_err(|err| exit::local(format!("cannot write {local}: {err}")))?;
             Ok(pretty(json!({
                 "remote_path": remote,
                 "local_path": local,
@@ -1176,7 +1177,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                 }
             }
             std::fs::write(&target, &bytes)
-                .map_err(|err| anyhow!("cannot write {local}: {err}"))?;
+                .map_err(|err| exit::local(format!("cannot write {local}: {err}")))?;
             Ok(pretty(json!({
                 "method": method,
                 "path": path,
@@ -1247,7 +1248,9 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                 .unwrap_or("")
                 .to_string();
             if reply.trim().is_empty() {
-                bail!("/status returned no text; the counters are unavailable");
+                return Err(exit::api(
+                    "/status returned no text; the counters are unavailable",
+                ));
             }
             let status = crate::usage::parse_status(&reply);
             let quota = {

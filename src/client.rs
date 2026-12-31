@@ -5,10 +5,11 @@
 //! (`HatchHttpApi`, `HatchVmRepository`) and the web bundle both drive the same
 //! `/chat/*` and `/fs/*` routes over the Noise channel.
 
+use crate::exit;
 use crate::http::{Bootstrap, MuseHttp};
 use crate::transport::HatchConnection;
 use crate::wire::Header;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,6 +109,7 @@ fn looks_like_auth_failure(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::anyhow;
 
     fn event(role: &str, message_id: &str, text: &str, status: Option<&str>) -> Value {
         let mut value = json!({
@@ -849,11 +851,11 @@ impl MuseClient {
         // an easy fix, but the field is only written on a successful dial, so
         // reading it back here was always `None` and the wake never happened.
         let Some(vm_id) = bootstrap_vm_id_from(&bootstrap) else {
-            bail!(
+            return Err(exit::network(format!(
                 "no Hatch gateway accepted the connection after {rounds} rounds, and the \
                  bootstrap exposed no vm_id to wake: {}",
                 failures.join(" | ")
-            );
+            )));
         };
 
         // Bound the wake call: it is an ordinary HTTP request, and a hung one
@@ -865,7 +867,7 @@ impl MuseClient {
                 .await
             {
                 Ok(result) => result,
-                Err(_) => Err(anyhow!("the wake request did not answer within 10s")),
+                Err(_) => Err(exit::network("the wake request did not answer within 10s")),
             }
         };
         let wake_error = woken.err().map(|err| err.to_string());
@@ -902,17 +904,17 @@ impl MuseClient {
         // result is known here; whether the VM was asleep is not, so the text
         // says what was observed rather than what caused it.
         match wake_error {
-            None => bail!(
+            None => Err(exit::network(format!(
                 "the wake request was accepted but no Hatch gateway answered within 20s \
                  ({} dial attempts after {rounds} rounds). Dial failures: {}",
                 attempts,
                 tail(&wake_failures, 3).join(" | ")
-            ),
-            Some(wake_error) => bail!(
+            ))),
+            Some(wake_error) => Err(exit::network(format!(
                 "no Hatch gateway accepted the connection after {rounds} rounds and the wake \
                  request failed: {wake_error}. Dial failures: {}",
                 failures.join(" | ")
-            ),
+            ))),
         }
     }
 
@@ -1030,11 +1032,11 @@ impl MuseClient {
                 self.disconnect().await;
                 self.rpc_once(method, path, params).await
             }
-            Ok(false) => {
-                Err(err.context("401 and the stored session no longer validates; run `muse login`"))
-            }
-            Err(recover_err) => Err(err.context(format!(
-                "401 and the credential refresh failed: {recover_err}"
+            Ok(false) => Err(exit::auth(format!(
+                "401 and the stored session no longer validates; run `muse login`: {err:#}"
+            ))),
+            Err(recover_err) => Err(exit::auth(format!(
+                "401 and the credential refresh failed: {recover_err:#}; {err:#}"
             ))),
         }
     }
@@ -1047,10 +1049,10 @@ impl MuseClient {
             .await?;
         let response = response.ensure_ok()?;
         if !response.is_json() {
-            bail!(
+            return Err(exit::api(format!(
                 "{path} returned {} bytes of binary data; use `muse fs get` or `muse raw`",
                 response.body.len()
-            );
+            )));
         }
         let value = response.json()?;
         Ok(unwrap_envelope(value)?)
@@ -1107,10 +1109,10 @@ impl MuseClient {
             .await?;
         let response = response.ensure_ok()?;
         if !response.is_json() {
-            bail!(
+            return Err(exit::api(format!(
                 "/approvals/batch-decide returned {} bytes of binary data",
                 response.body.len()
-            );
+            )));
         }
         let value = response.json()?;
         unwrap_envelope(value)
@@ -1244,10 +1246,10 @@ impl MuseClient {
             .await?;
         let response = response.ensure_ok()?;
         if !response.is_json() {
-            bail!(
+            return Err(exit::api(format!(
                 "{path} returned {} bytes of binary data",
                 response.body.len()
-            );
+            )));
         }
         Ok(unwrap_envelope(response.json()?)?)
     }
@@ -1341,10 +1343,10 @@ impl MuseClient {
         // gateway. Reporting "no reply" for it would read as "the agent stayed
         // silent", which is a different fact and the wrong one to hand back.
         if events.is_empty() {
-            bail!(
+            return Err(exit::api(format!(
                 "the gateway returned no acknowledgement for the submission; the prompt was \
                  not confirmed as delivered"
-            );
+            )));
         }
         let ack = events.first().cloned().unwrap_or(Value::Null);
         let session_id = ack
@@ -1358,10 +1360,10 @@ impl MuseClient {
             .map(str::to_string);
 
         let Some(session) = session_id.clone() else {
-            bail!(
+            return Err(exit::api(format!(
                 "the gateway acknowledged the prompt but returned no session id; \
                  poll muse_history manually. ack={ack}"
-            );
+            )));
         };
 
         let deadline = std::time::Instant::now() + reply_timeout;
@@ -1483,14 +1485,14 @@ impl MuseClient {
             .and_then(Value::as_array)
             .and_then(|entries| entries.first())
             .cloned()
-            .ok_or_else(|| anyhow!("fs/reads returned no entries for {path}"))?;
+            .ok_or_else(|| exit::api(format!("fs/reads returned no entries for {path}")))?;
         if let Some(error) = entry.get("error").and_then(Value::as_str) {
-            bail!("fs/reads failed for {path}: {error}");
+            return Err(exit::api(format!("fs/reads failed for {path}: {error}")));
         }
         let encoded = entry
             .get("data_base64")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("fs/reads returned no data for {path}"))?;
+            .ok_or_else(|| exit::api(format!("fs/reads returned no data for {path}")))?;
         let bytes = base64_decode(encoded)?;
         let text = entry
             .get("text")
@@ -1591,10 +1593,10 @@ impl MuseClient {
             .await?;
         let response = response.ensure_ok()?;
         if !response.is_json() {
-            bail!(
+            return Err(exit::api(format!(
                 "/fs/write returned {} bytes of binary data",
                 response.body.len()
-            );
+            )));
         }
         Ok(unwrap_envelope(response.json()?)?)
     }
@@ -1629,9 +1631,12 @@ impl MuseClient {
     /// partial transfer never replaces the destination.
     pub async fn fs_upload(&self, local: &Path, remote: &str) -> Result<Value> {
         let metadata = std::fs::metadata(local)
-            .map_err(|err| anyhow!("cannot read {}: {err}", local.display()))?;
+            .map_err(|err| exit::local(format!("cannot read {}: {err}", local.display())))?;
         if !metadata.is_file() {
-            bail!("{} is not a regular file", local.display());
+            return Err(exit::local(format!(
+                "{} is not a regular file",
+                local.display()
+            )));
         }
         let size = metadata.len() as usize;
         let destination = normalize_gateway_path(remote);
@@ -1664,9 +1669,9 @@ impl MuseClient {
                     let uploaded = info.get("size").and_then(Value::as_u64).unwrap_or_default();
                     if uploaded != size as u64 {
                         let _ = self.fs_delete(&temp, false).await;
-                        bail!(
+                        return Err(exit::api(format!(
                             "upload size mismatch: server reports {uploaded} bytes, local file is {size}"
-                        );
+                        )));
                     }
                     self.fs_rename(&temp, &destination).await?;
                 }
@@ -1703,7 +1708,10 @@ impl MuseClient {
         for index in 0..total_chunks {
             let read = handle.read(&mut buffer)?;
             if read == 0 {
-                bail!("local file ended after {} of {total_chunks} chunks", index);
+                return Err(exit::local(format!(
+                    "local file ended after {} of {total_chunks} chunks",
+                    index
+                )));
             }
             self.write_chunk(target, &buffer[..read], index != 0)
                 .await?;
@@ -1884,7 +1892,7 @@ fn attachment_item(path: &Path, kind: AttachmentKind) -> Result<Value> {
         );
     }
     let raw = std::fs::read(path)
-        .map_err(|err| anyhow!("cannot read attachment {}: {err}", path.display()))?;
+        .map_err(|err| exit::local(format!("cannot read attachment {}: {err}", path.display())))?;
     let limit = match kind {
         AttachmentKind::Image => IMAGE_LIMIT,
         AttachmentKind::File => FILE_LIMIT,
@@ -1919,5 +1927,5 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
         .decode(text)
-        .map_err(|err| anyhow!("invalid base64 payload: {err}"))
+        .map_err(|err| exit::api(format!("invalid base64 payload: {err}")))
 }

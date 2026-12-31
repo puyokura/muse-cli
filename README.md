@@ -20,6 +20,49 @@ cargo build --release
 
 `target/release/muse` が生成される。単体テストは `cargo test`。
 
+## 機械可読契約（`--json` と終了コード）
+
+外部プロセスから制御するための契約を全コマンドで揃えている。
+
+- すべてのコマンドが `--json` を受け付ける。既定が表やテキストのコマンド
+  （`threads` / `quota` / `usage` / `doctor` / `peers` / `approvals list` /
+  `slash` / `tools` など）は `--json` で JSON になる。もともと JSON のコマンドは
+  そのまま JSON を返す。
+- 成功時の stdout は1つの JSON 文書（`history --follow` だけは JSON Lines）。
+  通知・進捗は stderr に出し、stdout を汚さない。
+- `--json` を付けたときのエラーは stderr に次の形で1つ返す。
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "usage",
+    "message": "missing required argument <prompt>",
+    "exit_code": 2
+  }
+}
+```
+
+`--json` が無いときのエラーは従来どおり stderr の `Error: ...` テキストで、終了コードは同じ。
+
+| 終了コード | `code` | 意味 |
+|---|---|---|
+| `0` | — | 成功（`doctor` の `warn` / `skip` を含む） |
+| `1` | `local` | ローカル I/O・状態ファイル・設定、`doctor` の `fail` |
+| `2` | `usage` | 引数不足、未知のフラグ、入力バリデーション、確認フラグ不足 |
+| `3` | `auth` | 未ログイン、セッション失効、HTTP 401、資格情報の欠落 |
+| `4` | `api` | リモート API の HTTP エラー、応答形式の不一致、経路の拒否 |
+| `5` | `network` | 接続不可、プロキシ・TLS・DNS 失敗、タイムアウト、接続断 |
+| `6` | `partial` | 一部だけ適用された・結果が確定していない（承認の部分失敗など） |
+
+`muse doctor --json` はレポート自体が `"ok": false` を持つため、`fail` のときも
+stderr にエラー JSON を重ねず終了コード 1 だけを返す。`muse approvals decide` の
+部分失敗は、成功分のサマリーを stdout に残したまま終了コード 6 を返す。
+
+`muse version --json` は `{"name":"muse","version":"..."}`、`muse help --json` は
+`{"name":"muse","version":"...","help":"..."}`、`muse tools --json` は
+`{"tools":["..."]}`、`muse slash --json` は `{"commands":[...]}` を返す。
+
 ## 動作確認（`muse doctor`）
 
 端末を開かずに、どこが壊れているかを層ごとに答える。
@@ -61,13 +104,13 @@ Windows PowerShell 5.1 には独立した2つの問題がある。どちらも�
 'muse に渡る argv':  ["{method:/api/session/delete,session_id:x}"]
 ```
 
-つまり `--json` に JSON を直接書く方法は、このシェルでは成立しない。そこで **`--set key=value`** を用意した。
+つまり `--body` に JSON を直接書く方法は、このシェルでは成立しない。そこで **`--set key=value`** を用意した。
 引用符を一切含まないので、どのシェルでも壊れない。真偽値・整数・カンマ区切りの配列は自動で型付けする。
 
 ```
 muse rpc POST /fs/stat --set path=MEMORY.md
 muse rpc POST /api/session/delete --set session_id=xxxx --set method=/api/session/delete --confirm
-muse goals list --set include_archived=true
+muse rpc GET /api/goals --set include_archived=true
 muse fs search --set name=x --set extensions=md,txt
 ```
 
@@ -77,10 +120,13 @@ JSON を渡す手段は優先順に次のとおり。
 |---|---|
 | `--set key=value` | 常に。第一選択 |
 | `--json-file PATH` | 常に。入れ子の深い JSON やファイルから |
-| `--json JSON` | bash / cmd など引用符を保つシェル |
-| `--json -` | 明示時のみ stdin を UTF-8 として読む |
+| `--body JSON` | bash / cmd など引用符を保つシェル |
+| `--body -` | 明示時のみ stdin を UTF-8 として読む |
 
-`--json -` を使うときだけ次を設定する。
+`--json` は出力形式のスイッチであり、JSON 入力には使わない。追加された `--body` が
+旧来の `--json JSON` / `--json -` の置き換えで、`--json-file` と `--set` はそのまま使える。
+
+`--body -` を使うときだけ次を設定する。
 
 ```powershell
 $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -328,13 +374,26 @@ muse experiences search <query>
 muse experiences details <search_ref> <result_ref>
 muse experiences availability <options_ref>
 muse avatar
-muse web <METHOD> /api/... [--json JSON] [--csrf]
+muse web <METHOD> /api/... [--body JSON] [--csrf]
 muse relay <prompt> --muse-session <id> --dsh-session <id> --dsh-model <name>
-muse rpc <METHOD> <path> [--set k=v]... [--json-file F] [--confirm]
+muse rpc <METHOD> <path> [--set k=v]... [--body JSON] [--json-file F] [--confirm]
 muse tools
-muse call <tool> [--json JSON]
+muse call <tool> [--body JSON]
 muse mcp
 ```
+
+## プロンプトを stdin から渡す
+
+`chat` / `ask` / `relay` は位置引数の代わりに `--stdin` でプロンプトを読める。
+stdin 全体を1つのプロンプトとして扱い、末尾の CR/LF だけを除く。位置引数と
+`--stdin` の併用は、どちらが送られるか曖昧になるためエラーにする。
+
+```
+printf '%s' 'このスレッドは実験用です' | muse chat --stdin --thread lab --json
+cat prompt.txt | muse relay --stdin --muse-session <id> --dsh-session <id> --dsh-model <name>
+```
+
+空の stdin は「プロンプトが無い」として終了コード 2 で止まり、送信されない。
 
 ## 新着の追跡（`history --follow`）
 
@@ -453,7 +512,7 @@ recent  5c0b8bab-... timed_out  POST ruxa.xsns.jp/api/users/show egress approval
 なるので、その間にキューが変われば対象も変わる（プレビューであって予約ではない）。
 
 部分失敗では `attempted` / `decided`（成功数）/ `failed` を返し、`failed` が 1 以上なら
-終了コードは 0 以外になる。再実行すると成功済みの分も再適用になるので、
+終了コードは 6（`partial`）になる。再実行すると成功済みの分も再適用になるので、
 出力の `results` を見て残りだけを指定する。
 
 MCP では `muse_approvals` ツールが同じことをする（action=list/show/decide）。
