@@ -108,7 +108,10 @@ async fn run(raw: Vec<String>) -> Result<()> {
         head += 1;
     }
     let head_command = filtered.get(head).map(String::as_str);
-    let any_help = filtered.iter().any(|arg| arg == "--help" || arg == "-h");
+    let any_help = filtered
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h");
     if head == filtered.len() || matches!(head_command, Some("help" | "--help" | "-h")) || any_help
     {
         if exit::wants_json(&filtered) {
@@ -180,80 +183,17 @@ async fn run(raw: Vec<String>) -> Result<()> {
     }
 }
 
-const GLOBAL_FLAGS: [&str; 4] = ["json", "state", "thread", "session"];
-
 fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
-    let known: &[&str] = match command {
-        "status" | "ping" | "model" | "avatar" | "logout" | "tools" => &[],
-        "peers" => &["confirm"],
-        "experiences" => &[],
-        "login" => &["start", "finish", "region"],
-        "threads" => &["all"],
-        "thread" => &["confirm"],
-        "chat" | "ask" => &["no-wait", "image", "file", "timeout", "stdin"],
-        "doctor" => &["live"],
-        "wake" => &[],
-        "quota" => &[],
-        "slash" => &["list", "timeout"],
-        "usage" => &["timeout"],
-        "relay" => &[
-            "muse-session",
-            "dsh-session",
-            "dsh-model",
-            "image",
-            "file",
-            "timeout",
-            "poll",
-            "stdin",
-        ],
-        "history" => &["limit", "follow", "interval", "until-idle", "count"],
-        "cancel" => &[],
-        "fs" => &[
-            "recursive",
-            "confirm",
-            "offset",
-            "len",
-            "base64",
-            "ext",
-            "preset",
-        ],
-        "goals" => &[
-            "all",
-            "title",
-            "summary",
-            "description",
-            "status",
-            "emoji",
-            "momentum",
-            "confirm",
-        ],
-        "settings" => &[],
-        "raw" => &["method", "out", "timeout", "body", "json-file", "set"],
-        "rpc" | "service" => &["body", "json-file", "set", "confirm"],
-        "approvals" => &[
-            "confirm",
-            "limit",
-            "verbose",
-            "pending-only",
-            "all",
-            "subject",
-            "dry-run",
-        ],
-        "web" => &["body", "csrf", "json-file", "set"],
-        "call" => &["body", "json-file", "set"],
-        _ => return Ok(()),
+    let Some(known) = cli::known_flags(command) else {
+        return Ok(());
     };
     for name in args.supplied() {
-        if GLOBAL_FLAGS.contains(&name.as_str()) || known.contains(&name.as_str()) {
+        if known.contains(&name.as_str()) {
             continue;
         }
-        let mut all: Vec<&str> = GLOBAL_FLAGS.to_vec();
-        all.extend_from_slice(known);
-        all.sort();
-        all.dedup();
         bail!(
             "unknown flag `--{name}` for `muse {command}`; known flags: {}",
-            all.join(", ")
+            known.join(", ")
         );
     }
     Ok(())
@@ -352,7 +292,8 @@ REQUEST BODY JSON
 GLOBAL
   --json         JSON to stdout; errors as JSON on stderr (all commands)
   --state PATH   Session file (default: OS config dir/muse-mcp/session.json)
-  --thread NAME  Target a named sub-chat
+  --thread NAME  Target a named sub-chat (conversation commands)
+  --session UUID Target a conversation directly (conversation commands)
 
 EXIT CODES
   0 success   1 local I/O, state, or doctor fail   2 usage/validation

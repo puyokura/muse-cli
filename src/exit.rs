@@ -142,6 +142,13 @@ pub fn error_json(kind: Kind, message: impl Into<String>) -> Value {
 }
 
 pub fn wants_json(raw: &[String]) -> bool {
-    raw.iter()
-        .any(|arg| arg == "--json" || arg.starts_with("--json="))
+    for arg in raw {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true;
+        }
+    }
+    false
 }

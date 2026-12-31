@@ -3,25 +3,178 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
 
-const BOOLEAN_SWITCHES: [&str; 14] = [
-    "confirm",
-    "csrf",
-    "follow",
-    "json",
-    "no-wait",
-    "recursive",
-    "all",
-    "base64",
-    "help",
-    "json-stdin",
-    "stdin",
-    "verbose",
-    "pending-only",
-    "dry-run",
+pub const GLOBAL_FLAGS: &[&str] = &["json", "state"];
+
+pub const FLAG_SPECS: &[(&str, bool)] = &[
+    ("json", false),
+    ("state", true),
+    ("thread", true),
+    ("session", true),
+    ("help", false),
+    ("json-stdin", false),
+    ("confirm", false),
+    ("csrf", false),
+    ("follow", false),
+    ("no-wait", false),
+    ("recursive", false),
+    ("all", false),
+    ("base64", false),
+    ("stdin", false),
+    ("verbose", false),
+    ("pending-only", false),
+    ("dry-run", false),
+    ("live", false),
+    ("list", false),
+    ("start", true),
+    ("finish", true),
+    ("region", true),
+    ("image", true),
+    ("file", true),
+    ("timeout", true),
+    ("muse-session", true),
+    ("dsh-session", true),
+    ("dsh-model", true),
+    ("poll", true),
+    ("limit", true),
+    ("interval", true),
+    ("until-idle", true),
+    ("count", true),
+    ("offset", true),
+    ("len", true),
+    ("ext", true),
+    ("preset", true),
+    ("title", true),
+    ("summary", true),
+    ("description", true),
+    ("status", true),
+    ("emoji", true),
+    ("momentum", true),
+    ("method", true),
+    ("out", true),
+    ("body", true),
+    ("json-file", true),
+    ("set", true),
+    ("subject", true),
 ];
 
-pub fn is_boolean_switch(name: &str) -> bool {
-    BOOLEAN_SWITCHES.contains(&name)
+pub const COMMAND_FLAGS: &[(&str, &[&str])] = &[
+    ("status", &[]),
+    ("ping", &[]),
+    ("model", &[]),
+    ("avatar", &[]),
+    ("logout", &[]),
+    ("tools", &[]),
+    ("peers", &["confirm"]),
+    ("experiences", &[]),
+    ("login", &["start", "finish", "region"]),
+    ("threads", &["all"]),
+    ("thread", &["confirm"]),
+    (
+        "chat",
+        &[
+            "no-wait", "image", "file", "timeout", "stdin", "thread", "session",
+        ],
+    ),
+    (
+        "ask",
+        &[
+            "no-wait", "image", "file", "timeout", "stdin", "thread", "session",
+        ],
+    ),
+    ("doctor", &["live"]),
+    ("wake", &[]),
+    ("quota", &[]),
+    ("slash", &["list", "timeout", "thread", "session"]),
+    ("usage", &["timeout", "thread", "session"]),
+    (
+        "relay",
+        &[
+            "muse-session",
+            "dsh-session",
+            "dsh-model",
+            "image",
+            "file",
+            "timeout",
+            "poll",
+            "stdin",
+            "thread",
+            "session",
+        ],
+    ),
+    (
+        "history",
+        &[
+            "limit",
+            "follow",
+            "interval",
+            "until-idle",
+            "count",
+            "thread",
+            "session",
+        ],
+    ),
+    ("cancel", &["thread", "session"]),
+    (
+        "fs",
+        &[
+            "recursive",
+            "confirm",
+            "offset",
+            "len",
+            "base64",
+            "ext",
+            "preset",
+        ],
+    ),
+    (
+        "goals",
+        &[
+            "all",
+            "title",
+            "summary",
+            "description",
+            "status",
+            "emoji",
+            "momentum",
+            "confirm",
+        ],
+    ),
+    ("settings", &[]),
+    (
+        "raw",
+        &["method", "out", "timeout", "body", "json-file", "set"],
+    ),
+    ("rpc", &["body", "json-file", "set", "confirm"]),
+    ("service", &["body", "json-file", "set", "confirm"]),
+    (
+        "approvals",
+        &[
+            "confirm",
+            "limit",
+            "verbose",
+            "pending-only",
+            "all",
+            "subject",
+            "dry-run",
+        ],
+    ),
+    ("web", &["body", "csrf", "json-file", "set"]),
+    ("call", &["body", "json-file", "set"]),
+];
+
+pub fn flag_takes_value(name: &str) -> bool {
+    FLAG_SPECS
+        .iter()
+        .any(|(flag, takes_value)| *flag == name && *takes_value)
+}
+
+pub fn known_flags(command: &str) -> Option<Vec<&'static str>> {
+    let (_, flags) = COMMAND_FLAGS.iter().find(|(name, _)| *name == command)?;
+    let mut known: Vec<&'static str> = GLOBAL_FLAGS.to_vec();
+    known.extend_from_slice(flags);
+    known.sort_unstable();
+    known.dedup();
+    Some(known)
 }
 
 pub struct Args {
@@ -39,11 +192,11 @@ impl Args {
 
         while index < raw.len() {
             let token = &raw[index];
+            if token == "--" {
+                positionals.extend(raw[index + 1..].iter().cloned());
+                break;
+            }
             if let Some(rest) = token.strip_prefix("--") {
-                if rest.is_empty() {
-                    bail!("empty flag `--`");
-                }
-
                 if let Some((name, value)) = rest.split_once('=') {
                     if name == "json" {
                         bail!(
@@ -59,13 +212,11 @@ impl Args {
                     continue;
                 }
 
-                let takes_value = if is_boolean_switch(rest) {
-                    false
+                let takes_value = if flag_takes_value(rest) {
+                    raw.get(index + 1)
+                        .is_some_and(|next| !next.starts_with("--"))
                 } else {
-                    match raw.get(index + 1) {
-                        Some(next) => !next.starts_with("--"),
-                        None => false,
-                    }
+                    false
                 };
                 if takes_value {
                     flags
