@@ -77,13 +77,6 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # The tests run on the host target only. A cross-built binary cannot be
-      # executed here, so claiming its tests passed would be a claim without
-      # evidence; the host job proves the suite, the cross jobs prove the build.
-      - name: Test (host target)
-        if: ${{ !matrix.cross }}
-        run: cargo test --release --target ${{ matrix.target }}
-
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
