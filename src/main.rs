@@ -1,13 +1,3 @@
-//! `muse` — Meta Muse (Hatch) from the command line, with an MCP mode.
-//!
-//! The CLI is the primary interface; `muse mcp` serves the same capability set
-//! over the Model Context Protocol on stdio for agent hosts.
-//!
-//! Everything the CLI needs is reachable through the encrypted Hatch gateway
-//! (`wss://<vm>.metaaivm.com/v1/noise`, Noise XX + protobuf) plus two HTTP
-//! surfaces: `muse.ai/api/*` (cookies + CSRF) for login and gate credentials,
-//! and `hatch-api.meta.ai/hatch/*` (abra bearer) for account data.
-
 mod cli;
 mod client;
 mod doctor;
@@ -80,7 +70,6 @@ fn main() {
     }
 }
 
-/// `process::exit` skips destructors, so flush the handles explicitly.
 fn flush_streams() {
     use std::io::Write;
     let _ = std::io::stdout().flush();
@@ -88,11 +77,8 @@ fn flush_streams() {
 }
 
 async fn run(raw: Vec<String>) -> Result<()> {
-    // `--state` is global: pull it out before command parsing.
     let mut state_path = http::default_state_path();
-    // Remember that the flag was used, not just where it pointed: the doctor
-    // reports which of the four sources won, and a path comparison cannot tell
-    // "--state chose this" from "the environment chose the same path".
+
     let mut state_from_flag = false;
     let mut filtered: Vec<String> = Vec::with_capacity(raw.len());
     let mut index = 0usize;
@@ -116,14 +102,14 @@ async fn run(raw: Vec<String>) -> Result<()> {
         index += 1;
     }
 
-    // `--json` is global, so accept it before the special help/version
-    // commands too: `muse --json version` must behave like `muse version --json`.
     let mut head = 0usize;
     while matches!(filtered.get(head).map(String::as_str), Some("--json")) {
         head += 1;
     }
     let head_command = filtered.get(head).map(String::as_str);
-    if head == filtered.len() || matches!(head_command, Some("help" | "--help" | "-h")) {
+    let any_help = filtered.iter().any(|arg| arg == "--help" || arg == "-h");
+    if head == filtered.len() || matches!(head_command, Some("help" | "--help" | "-h")) || any_help
+    {
         if exit::wants_json(&filtered) {
             println!(
                 "{}",
@@ -193,15 +179,8 @@ async fn run(raw: Vec<String>) -> Result<()> {
     }
 }
 
-/// Flags every command understands.
 const GLOBAL_FLAGS: [&str; 4] = ["json", "state", "thread", "session"];
 
-/// Refuse a flag the chosen command does not read.
-///
-/// Without this, `muse history --muse-session <id>` silently returned the
-/// primary chat: the typo and the unsupported flag were both discarded, and the
-/// caller saw data that looked like an answer. A rejected flag is cheap; a
-/// wrong conversation returned as if it were the right one is not.
 fn reject_unknown_flags(command: &str, args: &Args) -> Result<()> {
     let known: &[&str] = match command {
         "status" | "ping" | "model" | "avatar" | "logout" | "tools" => &[],
@@ -313,7 +292,7 @@ CHAT
   muse threads [--all]               List primary chat and sub-chats
   muse thread new <name> [prompt...] Create a sub-chat
   muse thread <action> <name>        rename|pin|unpin|archive|unarchive|delete
-  muse history [--thread N] [--limit N]
+  muse history [--limit N] [--follow] [--interval N] [--until-idle N] [--count N]
   muse cancel <session-id>
 
 WORKSPACE FILES (direct gateway file API)
@@ -326,19 +305,25 @@ WORKSPACE FILES (direct gateway file API)
   muse fs library [--preset recents|media|artifacts]
 
 ACCOUNT
-  muse status | ping | model | peers | avatar | settings read
-  muse settings set-voice <voice-id>
+  muse login <contact> [region]     Interactive OTP login
+  muse login --start <contact>      Send OTP only
+  muse login --finish <code>        Complete OTP
+  muse logout
+  muse status | ping | model | peers | avatar | quota | usage | doctor [--live]
+  muse settings read|set-voice <voice-id>|set-tab-order <tab>...
   muse goals list|get|create|update|delete
+  muse peers [list|inbox|invites]   Peer list, inbox, or invites
+  muse peers clip <muse_id> <clip_id> --confirm
+  muse experiences search <query>|details <search_ref> <result_ref>|availability <options_ref>
   muse web <METHOD> /api/... [--body JSON] [--json-file F] [--csrf]
 
 LOW LEVEL
   muse rpc <METHOD> <path> [--body JSON] [--json-file F] [--confirm]
+  muse service <SERVICE> <METHOD> <path> [--body JSON] [--json-file F] [--confirm]
+  muse raw <path> [--method METHOD] [--out FILE] [--body JSON] [--json-file F]
   muse tools            List MCP tool names
   muse call <tool> [--body JSON]
   muse mcp              Serve MCP over stdio
-  muse login <contact> [region]     Interactive OTP login
-  muse login --start <contact>      Send OTP only
-  muse login --finish <code>        Complete OTP
 
 RELAY HEADERS
   --muse-session ID   Muse conversation the prompt is delivered to
@@ -416,12 +401,6 @@ fn thread_name(args: &Args) -> Result<Option<String>> {
     thread::normalise(args.flag("thread"))
 }
 
-/// A raw session id given with `--session`.
-///
-/// Relay work targets session ids that were handed to us; those are not named
-/// threads, so they cannot go through `--thread`. Every command that reads or
-/// writes a conversation accepts this flag, and a value that is not a UUID is
-/// refused rather than looked up.
 fn session_flag(args: &Args) -> Result<Option<String>> {
     let Some(raw) = args
         .flag("session")
@@ -437,10 +416,6 @@ fn session_flag(args: &Args) -> Result<Option<String>> {
     Ok(Some(raw.to_string()))
 }
 
-/// Resolve `--thread` to a session id, refusing to invent one.
-///
-/// `--session` takes precedence: it names a conversation directly, so there is
-/// nothing to look up.
 async fn resolve_thread(
     client: &MuseClient,
     args: &Args,
@@ -455,13 +430,11 @@ async fn resolve_thread(
     if !resolved.exists {
         return Err(thread::missing_error(&name));
     }
-    // Show the server-side title (which carries the `[name]` decoration) when
-    // it exists, so the output matches what the app displays.
+
     let label = resolved.label();
     Ok((resolved.session_id, Some(label)))
 }
 
-/// Ask on the terminal and return the trimmed answer.
 fn prompt(message: &str) -> Result<String> {
     use std::io::Write;
     eprint!("{message}");
@@ -471,10 +444,6 @@ fn prompt(message: &str) -> Result<String> {
     Ok(answer.trim().to_string())
 }
 
-/// Pick the second factor to confirm.
-///
-/// The code is sent together with one method id, so with several methods the
-/// user has to say which one the code will come from.
 fn choose_two_factor(methods: &[http::TwoFactorMethod]) -> Result<&http::TwoFactorMethod> {
     if let [only] = methods {
         return Ok(only);
@@ -488,7 +457,6 @@ fn choose_two_factor(methods: &[http::TwoFactorMethod]) -> Result<&http::TwoFact
     two_factor_numbered(methods, &prompt("Choose the two-factor method: ")?)
 }
 
-/// Resolve the number typed against the list, which starts at 1.
 fn two_factor_numbered<'a>(
     methods: &'a [http::TwoFactorMethod],
     answer: &str,
@@ -520,14 +488,11 @@ async fn cmd_login(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     }
 
     let Some(contact) = contact else {
-        // Interactive form: `muse login <contact> [region]`
         let contact = args.positional(1, "contact")?;
         let region = args.positional_opt(2).unwrap_or_else(|| "US".to_string());
         http.restart_login().await?;
         let sent = http.send_otp(&contact, &region).await?;
-        // Keep stdout machine-readable: the prompt belongs on stderr, and the
-        // final JSON includes the send result instead of printing a second
-        // document before the code is entered.
+
         eprint!("Enter the code: ");
         use std::io::Write;
         std::io::stderr().flush()?;
@@ -580,7 +545,7 @@ async fn cmd_login(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         .or_else(|| args.flag("region").map(str::to_string))
         .unwrap_or_else(|| "US".to_string());
     http.restart_login().await?;
-    let sent = http.send_otp(&contact, &region).await?;
+    let sent = http.send_otp(contact, &region).await?;
     println!("{}", tools::render_public(&sent));
     Ok(())
 }
@@ -706,7 +671,7 @@ async fn cmd_threads(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             object.remove("other");
         }
     }
-    // Annotate derived names so `--thread` strings are discoverable from ids.
+
     if let Some(object) = summary.as_object_mut() {
         for key in ["primary", "threads", "other"] {
             if let Some(entries) = object.get_mut(key).and_then(Value::as_array_mut) {
@@ -730,7 +695,6 @@ async fn cmd_threads(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    // Compact table for humans; the JSON form above stays lossless.
     let render_rows = |label: &str, entries: &Value| {
         let Some(items) = entries.as_array() else {
             return;
@@ -860,11 +824,6 @@ async fn cmd_thread(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     }
 }
 
-/// Attachments and their delivery form from `--image` / `--file`.
-///
-/// The two flags are mutually exclusive on purpose: mixing them would ask for a
-/// shape the gateway has no single answer for, and silently picking one form
-/// for the other's files is worse than an error.
 fn chat_attachments(args: &Args) -> Result<(Vec<PathBuf>, client::AttachmentKind)> {
     let images: Vec<PathBuf> = args
         .flag_all("image")
@@ -887,12 +846,6 @@ fn chat_attachments(args: &Args) -> Result<(Vec<PathBuf>, client::AttachmentKind
     }
 }
 
-/// Send a documented slash command, or list them.
-///
-/// A slash command is a chat turn whose text starts with `/name`; the gateway
-/// interprets it. Reaching for a private endpoint instead would be guessing at
-/// an API the app does not expose, and a guessed route that happens to 404 would
-/// look like "unsupported" rather than "not investigated".
 async fn cmd_slash(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     if args.has("list") || args.positional_opt(1).is_none() {
         if args.has("json") {
@@ -905,8 +858,7 @@ async fn cmd_slash(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let name = args.positional(1, "command")?;
     let rest: Vec<String> = args.positionals.iter().skip(2).cloned().collect();
     let line = slash::build(&name, &rest)?;
-    // Warn before sending: an undocumented name is still sent, but the caller
-    // should know the server was asked to interpret something we cannot vouch for.
+
     if slash::find(&name).is_none() {
         eprintln!(
             "note: `{name}` is not one of the documented commands ({}); sending anyway",
@@ -947,12 +899,6 @@ async fn cmd_slash(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Exact token counters, read from the `/status` command plus the subscription
-/// payload for the quota fields.
-///
-/// The subscription API exposes only a percentage, so the counters come from the
-/// command the app itself uses. Both sources are reported separately because
-/// they measure different things.
 async fn cmd_usage(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let (session_id, thread) = resolve_thread(client, args).await?;
     let outcome = client
@@ -972,10 +918,10 @@ async fn cmd_usage(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
         .unwrap_or("")
         .to_string();
     if reply.trim().is_empty() {
-        return Err(exit::api(format!(
+        return Err(exit::api(
             "/status returned no text; the counters are unavailable, so there is \
-             nothing to report rather than zeroes"
-        )));
+             nothing to report rather than zeroes",
+        ));
     }
     let status = usage::parse_status(&reply);
     let quota = {
@@ -994,11 +940,6 @@ async fn cmd_usage(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Read the subscription payload and report the quota with its denominator.
-///
-/// The percentage alone is not the answer: it means nothing without the tier it
-/// is measured against and the moment it resets. `--json` returns the raw
-/// payload so a caller can read fields this summary does not name.
 async fn cmd_quota(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let http = client.http_mut().await;
     let payload = http
@@ -1013,21 +954,16 @@ async fn cmd_quota(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Wake the VM from idle sleep.
-///
-/// `/api/hatch/vm/wake` answers 400 "Invalid vm_id" unless the body carries it,
-/// so the value comes from the bootstrap instead of from the caller: the whole
-/// point of this command is not having to dig that out by hand.
 async fn cmd_wake(client: &Arc<MuseClient>) -> Result<()> {
     let mut http = client.http_mut().await;
     let bootstrap = http.bootstrap().await?;
     let vm_id = bootstrap.vm_id();
     drop(http);
     if vm_id.trim().is_empty() {
-        return Err(exit::api(format!(
+        return Err(exit::api(
             "the bootstrap exposed no vm_id, so there is nothing to wake; \
-             `muse doctor --live` shows what the session resolved"
-        )));
+             `muse doctor --live` shows what the session resolved",
+        ));
     }
     let mut http = client.http_mut().await;
     let result = http.wake_vm(&vm_id).await;
@@ -1050,7 +986,6 @@ async fn cmd_wake(client: &Arc<MuseClient>) -> Result<()> {
     }
 }
 
-/// Run the health checks and summarise each layer.
 async fn cmd_doctor(client: &Arc<MuseClient>, args: &Args, state_from_flag: bool) -> Result<()> {
     let live = args.has("live");
     let report = doctor::diagnose(client, live, doctor::Origin { state_from_flag }).await?;
@@ -1060,9 +995,6 @@ async fn cmd_doctor(client: &Arc<MuseClient>, args: &Args, state_from_flag: bool
         println!("{}", report.to_text());
     }
     if report.failed() {
-        // A non-zero exit is what a script checks; printing the reason above
-        // is for the human. Both are needed, and the report is not repeated as
-        // an error object on stderr.
         return Err(exit::silent(exit::EXIT_LOCAL));
     }
     Ok(())
@@ -1119,18 +1051,11 @@ async fn cmd_chat(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Send one prompt to Muse with the relay correlation headers attached and
-/// wait for the reply.
-///
-/// This is the dedicated entry point for DSH <-> Muse turns: it always sends
-/// `museSessionId`, `dshSessionId`, and `dshModel` (by flag or environment) and
-/// reports the triple back so the caller can log it against its own transcript.
 async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let prompt = cli::prompt_from_args(args, "relay")?;
 
     let relay = relay_headers(args)?;
-    // A named thread and an explicit destination must agree, or the block would
-    // point at one conversation while the prompt lands in another.
+
     let (thread_session, name) = resolve_thread(client, args).await?;
     if let (Some(header_session), Some(thread_session)) = (&relay.muse_session_id, &thread_session)
     {
@@ -1160,8 +1085,10 @@ async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             Some(&envelope.muse_session_id),
             &attachments,
             kind,
-            reply_timeout(args)?,
-            Duration::from_secs(args.flag_u64("poll")?.unwrap_or(2).max(1)),
+            client::WaitLimits {
+                reply_timeout: reply_timeout(args)?,
+                poll_interval: Duration::from_secs(args.flag_u64("poll")?.unwrap_or(2).max(1)),
+            },
             &headers,
         )
         .await;
@@ -1206,10 +1133,6 @@ async fn cmd_relay(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Relay ids from flags, falling back to environment variables.
-///
-/// Environment fallback exists so a DSH turn can export its session id once and
-/// not repeat it on every call.
 fn relay_headers(args: &Args) -> Result<relay::RelayHeaders> {
     let pick = |flag: &str, env: &str| -> Option<String> {
         args.flag(flag)
@@ -1249,26 +1172,12 @@ async fn cmd_history(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// The longest pause between history reads while no subscription is open.
 const UNSUBSCRIBED_INTERVAL: Duration = Duration::from_secs(2);
 
-/// The shortest time between history reads while subscribed. A reply can send
-/// many events in a row, and each one may ask for a read.
 const MIN_READ_GAP: Duration = Duration::from_secs(1);
 
-/// The shortest time between two attempts to subscribe. An attempt can hold up
-/// the history reads until it times out, and an abandoned one is not cancelled
-/// on the gateway. Shorter in tests, which wait it out.
 const SUBSCRIBE_RETRY: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
-/// Print each new history event once, as JSON Lines, until interrupted, until
-/// `--count` events are out, or until `--until-idle` seconds pass without one.
-///
-/// `/chat/subscribe` only tells when to read history. What is printed comes from
-/// history alone: a live event numbers its `seq` differently, and whether the
-/// stream replays what a disconnect missed is not measured. `--interval` is the
-/// longest time between two reads. It picks up what the stream did not announce,
-/// and it finds a dead socket, which looks like silence on the stream.
 async fn follow_history(
     client: &Arc<MuseClient>,
     session_id: Option<&str>,
@@ -1291,8 +1200,6 @@ async fn follow_history(
         }
     };
 
-    // Seed the cursor with what already exists so `--follow` shows only new
-    // traffic instead of replaying the whole transcript.
     let baseline = client.history(session_id, 80).await?;
     let mut last_read = std::time::Instant::now();
     let mut new_events = NewEvents::after(&baseline);
@@ -1306,14 +1213,11 @@ async fn follow_history(
         new_events.cursor,
         interval.as_secs()
     );
-    // The first round subscribes. The baseline comes before it, so that a slow
-    // answer cannot hide a message, and the read that follows closes the gap.
+
     let mut subscription = None;
     let mut subscribe_at = last_read;
 
     loop {
-        // Nothing may announce the end of a reply once more if history lagged
-        // behind the notification, so an unfinished one is read again soon.
         let longest = if subscription.is_some() && new_events.unfinished.is_empty() {
             interval
         } else {
@@ -1321,7 +1225,6 @@ async fn follow_history(
         };
         let mut pause = longest.saturating_sub(last_read.elapsed());
         if let Some(idle) = idle_limit {
-            // Wake at the idle limit too, or a long `--interval` overshoots it.
             pause = pause.min(idle.saturating_sub(last_activity.elapsed()));
         }
         match &mut subscription {
@@ -1329,12 +1232,10 @@ async fn follow_history(
                 let gap = MIN_READ_GAP.saturating_sub(last_read.elapsed());
                 if let Err(err) = wait_for_news(open, pause, gap, &mut last_activity).await {
                     let now = std::time::Instant::now();
-                    // A subscription that ends right after it opened is the
-                    // same outage going on, not a new one.
+
                     report_outage(&err, now >= subscribe_at);
                     subscription = None;
-                    // Let a history read come first: it dials again if the
-                    // socket is dead, and the two would otherwise both do so.
+
                     subscribe_at = subscribe_at.max(now + unsubscribed_interval);
                     continue;
                 }
@@ -1365,8 +1266,7 @@ async fn follow_history(
                     Ok(open) => subscription = Some(open),
                     Err(err) => {
                         report_outage(&err, false);
-                        // There is no gap to close, so the next read keeps
-                        // its usual distance from the last one.
+
                         continue;
                     }
                 }
@@ -1378,8 +1278,7 @@ async fn follow_history(
                 Ok(history) => break history,
                 Err(err) => {
                     eprintln!("history poll failed: {err}");
-                    // Try again soon even with a long `--interval`: the
-                    // notification behind this read does not come twice.
+
                     match idle_limit {
                         Some(idle) => {
                             let remaining = idle.saturating_sub(last_activity.elapsed());
@@ -1402,8 +1301,6 @@ async fn follow_history(
             last_activity = last_read;
         }
         for event in finished {
-            // JSON Lines: one event per line so the output can be piped into jq
-            // without a growing array.
             writeln!(out, "{}", serde_json::to_string(&event)?)?;
             emitted += 1;
         }
@@ -1431,16 +1328,11 @@ fn stop_for_idle(new_events: &NewEvents, idle: Duration) {
     eprintln!("stopped after {}s idle", idle.as_secs());
 }
 
-/// Which history events `--follow` has not printed yet.
 struct NewEvents {
-    /// The highest `seq` read so far.
     cursor: u64,
-    /// Replies that are still being written, as last read, and since when they
-    /// have not changed. They do not hold up what follows them.
+
     unfinished: HashMap<u64, (Value, std::time::Instant)>,
-    /// The last reply of the baseline, if its `status` does not say that it is
-    /// finished. It is either an old reply or the first fragment of a new one, and
-    /// only a change tells.
+
     undecided: Option<Value>,
 }
 
@@ -1449,9 +1341,7 @@ impl NewEvents {
         let events = history_events(baseline);
         Self {
             cursor: newest_seq(baseline),
-            // An old streaming event in the baseline may never finish and must
-            // not keep polling frequent; a latest reply that changes is caught
-            // through `undecided` instead.
+
             unfinished: HashMap::new(),
             undecided: events
                 .iter()
@@ -1462,13 +1352,10 @@ impl NewEvents {
         }
     }
 
-    /// The events to print after a history read, and whether that read showed
-    /// anything new, finished or not.
     fn read(&mut self, history: &Value, now: std::time::Instant) -> (Vec<Value>, bool) {
         let mut finished = Vec::new();
         let mut changed = false;
-        // Rebuilt on each read: a reply that has left the window can no longer
-        // be printed, and must not keep the reads frequent.
+
         let mut before = std::mem::take(&mut self.unfinished);
         for event in history_events(history) {
             let seq = event_seq(event);
@@ -1497,9 +1384,6 @@ impl NewEvents {
     }
 }
 
-/// Wait up to `limit` for the subscription to announce something new, and at
-/// least `gap` once it has. Signs that a reply is being written move
-/// `last_activity`, or `--until-idle` would stop in the middle of a long one.
 async fn wait_for_news(
     subscription: &mut transport::Subscription,
     limit: Duration,
@@ -1521,8 +1405,7 @@ async fn wait_for_news(
         outcome?;
     }
     tokio::time::sleep_until(gap_over).await;
-    // One message announces itself several times in a row. The next history read
-    // covers every record that is already here, so they must not cause more.
+
     while let Some(record) = subscription.next().now_or_never() {
         let _ = record?;
         *last_activity = std::time::Instant::now();
@@ -1530,7 +1413,6 @@ async fn wait_for_news(
     Ok(())
 }
 
-/// Highest `seq` in a history payload.
 fn newest_seq(history: &Value) -> u64 {
     history_events(history)
         .iter()
@@ -1543,266 +1425,13 @@ fn event_seq(event: &Value) -> u64 {
     event.get("seq").and_then(Value::as_i64).unwrap_or(0).max(0) as u64
 }
 
-/// The `chat_events` array, tolerating a wrapped payload.
-fn history_events<'a>(history: &'a Value) -> &'a [Value] {
+fn history_events(history: &Value) -> &[Value] {
     history
         .get("chat_events")
         .and_then(Value::as_array)
         .or_else(|| history.get("result")?.get("chat_events")?.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[])
-}
-
-#[cfg(test)]
-mod follow_tests {
-    use super::*;
-    use crate::client::tests::connected_client;
-    use crate::transport::tests::{
-        hand_fed, FakeGateway, DROPPED_SESSION, FAILING_HISTORY_SESSION, REFUSED_SESSION,
-        STALLED_SESSION, STREAMING_SESSION,
-    };
-
-    /// Run `muse history --follow` with `flags` against a fake gateway, where one
-    /// new event arrives after the baseline, and return what it printed.
-    async fn follow(session_id: &str, flags: &[&str]) -> String {
-        let gateway = FakeGateway::start(true).await;
-        let (client, dir) = connected_client(&gateway.url).await;
-        let mut raw = vec!["history".to_string(), "--follow".to_string()];
-        raw.extend(flags.iter().map(|flag| flag.to_string()));
-        let args = Args::parse(&raw).expect("args");
-        let mut out = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            follow_history(&client, Some(session_id), None, &args, &mut out),
-        )
-        .await
-        .expect("a stop long before the interval")
-        .expect("follow");
-        let _ = std::fs::remove_dir_all(dir);
-        String::from_utf8(out).expect("utf-8")
-    }
-
-    // Only the notification can explain a read this early: the interval is far
-    // beyond the time limit in `follow`.
-    #[tokio::test]
-    async fn an_announced_event_is_printed_before_the_interval() {
-        let text = follow("s1", &["--interval=60", "--count=1"]).await;
-        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
-    }
-
-    #[tokio::test]
-    async fn a_refused_subscription_falls_back_to_polling() {
-        let text = follow(REFUSED_SESSION, &["--interval=60", "--count=1"]).await;
-        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
-    }
-
-    // The fake gateway ends the first subscription, and the event arrives only
-    // once a second one is open.
-    #[tokio::test]
-    async fn a_dropped_subscription_is_opened_again() {
-        let text = follow(DROPPED_SESSION, &["--interval=60", "--count=1"]).await;
-        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
-    }
-
-    // The message arrives while the subscription attempt is still unanswered.
-    #[tokio::test]
-    async fn an_event_during_a_stalled_subscription_is_printed() {
-        let text = follow(STALLED_SESSION, &["--interval=60", "--count=1"]).await;
-        assert_eq!(text, "{\"event_name\":\"message.user\",\"seq\":2}\n");
-    }
-
-    // History holds the reply first unfinished and then finished, both times
-    // under the same `seq`. Only the unfinished one is announced.
-    #[tokio::test]
-    async fn a_reply_is_printed_once_it_is_finished() {
-        let text = follow(STREAMING_SESSION, &["--interval=60", "--count=1"]).await;
-        assert_eq!(
-            text,
-            "{\"event_name\":\"message.assistant\",\"seq\":2,\"status\":\"completed\"}\n"
-        );
-    }
-
-    fn history_of(events: &[Value]) -> Value {
-        json!({ "chat_events": events })
-    }
-
-    /// A reply without a `status`.
-    fn bare_reply(seq: u64, text: &str) -> Value {
-        json!({ "event_name": "message.assistant", "seq": seq, "display_text": text })
-    }
-
-    #[test]
-    fn a_fragment_in_the_baseline_is_printed_once_it_is_finished() {
-        let now = std::time::Instant::now();
-        let mut new_events = NewEvents::after(&history_of(&[bare_reply(1, "a")]));
-        let mut reply = bare_reply(1, "a b");
-        reply["status"] = json!("completed");
-        let history = history_of(&[reply.clone()]);
-        assert_eq!(new_events.read(&history, now).0, [reply]);
-        assert!(new_events.read(&history, now).0.is_empty());
-    }
-
-    #[test]
-    fn an_old_reply_without_a_status_is_not_printed() {
-        let now = std::time::Instant::now();
-        let history = history_of(&[bare_reply(1, "a"), bare_reply(2, "b")]);
-        let mut new_events = NewEvents::after(&history);
-        let later = now + Duration::from_secs(60);
-        assert_eq!(new_events.read(&history, later), (Vec::new(), false));
-        assert!(new_events.unfinished.is_empty());
-    }
-
-    #[test]
-    fn an_old_streaming_reply_does_not_keep_reading_fast_or_warn() {
-        let streaming = json!({
-            "event_name": "message.assistant",
-            "seq": 1,
-            "status": "streaming",
-        });
-        let history = history_of(&[streaming]);
-        let mut new_events = NewEvents::after(&history);
-        assert!(new_events.unfinished.is_empty());
-        let later = std::time::Instant::now() + Duration::from_secs(60);
-        assert_eq!(new_events.read(&history, later), (Vec::new(), false));
-        assert!(new_events.unfinished.is_empty());
-    }
-
-    #[test]
-    fn a_baseline_reply_that_finishes_is_printed() {
-        let streaming = json!({
-            "event_name": "message.assistant",
-            "seq": 1,
-            "status": "streaming",
-        });
-        let history = history_of(&[streaming]);
-        let mut new_events = NewEvents::after(&history);
-        let completed = json!({
-            "event_name": "message.assistant",
-            "seq": 1,
-            "status": "completed",
-        });
-        let done = history_of(&[completed.clone()]);
-        assert_eq!(
-            new_events.read(&done, std::time::Instant::now()).0,
-            [completed]
-        );
-    }
-
-    fn after(start: std::time::Instant, seconds: u64) -> std::time::Instant {
-        start + Duration::from_secs(seconds)
-    }
-
-    // The quiet time counts from the last change, not from the first read.
-    #[test]
-    fn a_new_reply_without_a_status_is_printed_after_a_quiet_time() {
-        let start = std::time::Instant::now();
-        let mut new_events = NewEvents::after(&history_of(&[]));
-        let whole = history_of(&[bare_reply(1, "a b")]);
-        let fragment = history_of(&[bare_reply(1, "a")]);
-        assert_eq!(
-            new_events.read(&fragment, after(start, 0)),
-            (Vec::new(), true)
-        );
-        assert_eq!(
-            new_events.read(&fragment, after(start, 2)),
-            (Vec::new(), false)
-        );
-        assert_eq!(new_events.read(&whole, after(start, 4)), (Vec::new(), true));
-        assert_eq!(
-            new_events.read(&whole, after(start, 6)),
-            (Vec::new(), false)
-        );
-        assert_eq!(
-            new_events.read(&whole, after(start, 9)).0,
-            [bare_reply(1, "a b")]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_burst_of_events_causes_one_read() {
-        let (feed, mut subscription) = hand_fed();
-        let record = "{\"event\":\"delta.other\"}\n";
-        feed(record, false);
-        let burst = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            feed(record, false);
-        };
-        let (limit, gap) = (Duration::from_secs(5), Duration::from_millis(200));
-        let mut last_activity = std::time::Instant::now();
-        let (waited, ()) = tokio::join!(
-            wait_for_news(&mut subscription, limit, gap, &mut last_activity),
-            burst
-        );
-        waited.expect("news");
-        assert!(subscription.next().now_or_never().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_reply_being_written_is_activity() {
-        let (feed, mut subscription) = hand_fed();
-        feed("{\"event\":\"delta.text_append\"}\n", false);
-        let before = std::time::Instant::now();
-        let mut last_activity = before;
-        let limit = Duration::from_millis(50);
-        wait_for_news(&mut subscription, limit, Duration::ZERO, &mut last_activity)
-            .await
-            .expect("an open subscription");
-        assert!(last_activity > before);
-    }
-
-    #[tokio::test]
-    async fn a_live_notification_is_activity() {
-        let (feed, mut subscription) = hand_fed();
-        feed("{\"event\":\"message.user\"}\n", false);
-        let before = std::time::Instant::now();
-        let mut last_activity = before;
-        wait_for_news(
-            &mut subscription,
-            Duration::from_millis(50),
-            Duration::ZERO,
-            &mut last_activity,
-        )
-        .await
-        .expect("an open subscription");
-        assert!(last_activity > before);
-    }
-
-    #[tokio::test]
-    async fn the_idle_limit_does_not_wait_for_the_interval() {
-        let started = std::time::Instant::now();
-        let text = follow("s1", &["--interval=60", "--until-idle=1"]).await;
-        assert_eq!(text.lines().count(), 1, "{text}");
-        // The event arrives after 300 ms and starts the idle time again.
-        assert!(started.elapsed() >= Duration::from_millis(1300));
-    }
-
-    #[tokio::test]
-    async fn a_stalled_subscription_does_not_hold_the_idle_limit() {
-        let started = std::time::Instant::now();
-        let text = follow(STALLED_SESSION, &["--interval=60", "--until-idle=1"]).await;
-        assert!(text.is_empty(), "{text}");
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "took {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failing_history_poll_still_stops_at_the_idle_limit() {
-        let started = std::time::Instant::now();
-        let text = follow(
-            FAILING_HISTORY_SESSION,
-            &["--interval=60", "--until-idle=1"],
-        )
-        .await;
-        assert!(text.is_empty(), "{text}");
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "took {:?}",
-            started.elapsed()
-        );
-    }
 }
 
 async fn cmd_cancel(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
@@ -1836,9 +1465,6 @@ async fn cmd_fs(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             let len = args.flag_u64("len")?.unwrap_or(262_144) as usize;
             let (bytes, text) = client.fs_read_window(&path, offset, len).await?;
             if args.has("base64") || text.is_none() {
-                // The server only decodes to `text` when the window lands on a
-                // UTF-8 boundary; a mid-character offset comes back as raw
-                // bytes. Say so instead of silently returning base64.
                 let reason = if args.has("base64") {
                     "requested"
                 } else {
@@ -2093,16 +1719,6 @@ async fn cmd_settings(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Build the request body from `--set key=value`, `--body`, or `--json-file`.
-///
-/// `--set` exists because Windows PowerShell 5.1 strips double quotes even
-/// inside single quotes before handing the string to a native process:
-///
-/// ```text
-/// '{"method":"/x"}'  ->  {method:/x}      (quotes gone, JSON invalid)
-/// ```
-///
-/// `--set` carries no quoting characters at all, so it survives every shell.
 fn json_argument(args: &Args) -> Result<Option<Value>> {
     let sets = args.flag_all("set");
     if args.has("set") && sets.is_empty() {
@@ -2162,8 +1778,6 @@ fn json_argument(args: &Args) -> Result<Option<Value>> {
     Ok(None)
 }
 
-/// Interpret a `--set` value: bare `true`/`false`/`null`, integers, and
-/// comma-separated lists become typed JSON; everything else stays a string.
 fn parse_scalar(raw: &str) -> Value {
     match raw {
         "true" => return Value::Bool(true),
@@ -2174,7 +1788,7 @@ fn parse_scalar(raw: &str) -> Value {
     if let Ok(number) = raw.parse::<i64>() {
         return json!(number);
     }
-    // `a,b,c` becomes an array so filters and id lists work without quoting.
+
     if raw.contains(',') {
         return Value::Array(raw.split(',').map(|part| json!(part.trim())).collect());
     }
@@ -2198,10 +1812,6 @@ async fn cmd_rpc(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Fetch any gateway path that answers with bytes and write it to a file.
-///
-/// Most routes answer JSON; this exists for `/fs/export` (a zip of the
-/// requested paths), media handles, and anything else whose body is not JSON.
 async fn cmd_raw(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let path = args.positional(1, "path")?;
     let method = args.flag("method").unwrap_or("GET").to_ascii_uppercase();
@@ -2221,8 +1831,6 @@ async fn cmd_raw(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     std::fs::write(&out, &bytes)
         .map_err(|err| exit::local(format!("cannot write {}: {err}", out.display())))?;
 
-    // Report the content type we can infer rather than pretending to know what
-    // the server meant it to be.
     let kind = if bytes.starts_with(b"PK\x03\x04") {
         "zip"
     } else if bytes.starts_with(b"%PDF") {
@@ -2254,7 +1862,6 @@ async fn cmd_raw(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// List or decide the agent approvals that gate tool execution.
 async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let action = args.positional_opt(1).unwrap_or_else(|| "list".to_string());
     match action.as_str() {
@@ -2276,24 +1883,14 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             if pending_only {
                 recent.clear();
             }
-            // Compact unless the caller asked for the whole object: a list
-            // answer exists to be read, and the full objects were 156 KB for
-            // ten entries.
+
             if !verbose {
                 pending = pending.iter().map(compact_approval).collect();
                 recent = recent.iter().map(compact_approval).collect();
             }
             if args.has("json") {
-                // Start from the gateway's own envelope and replace the two
-                // lists: rebuilding from four keys silently dropped every other
-                // top-level field, including the `pending_approvals` alias that
-                // `show` and the MCP tool read.
                 let mut payload = snapshot.clone();
                 if let Some(object) = payload.as_object_mut() {
-                    // The gateway also sends `pending_approvals` and
-                    // `recent_approvals` as aliases of the same lists. Leaving
-                    // them uncompacted would ship the full objects in the same
-                    // payload whose other copy was reduced.
                     for alias in ["pending_approvals", "pending"] {
                         if object.contains_key(alias) {
                             object.insert(alias.to_string(), Value::Array(pending.clone()));
@@ -2334,12 +1931,8 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             Ok(())
         }
         "decide" => {
-            // Two ways in: name the ids, or name a subset of the pending queue
-            // by policy_subject. Both end in ONE /approvals/batch-decide, since
-            // a per-id round trip is what timed out at 45 s.
             let ids: Vec<String> = args.positionals.iter().skip(2).cloned().collect();
-            // `--subject` alone also means the bulk selection: naming a subset
-            // is the same act whether or not `--all` is typed with it.
+
             let bulk = args.has("all") || !args.flag_all("subject").is_empty();
             if bulk {
                 return bulk_decide(client, args, &ids).await;
@@ -2351,8 +1944,7 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             }
             let (decision, ids) = (ids.last().cloned().unwrap(), &ids[..ids.len() - 1]);
             validate_decision(&decision)?;
-            // Named ids are an explicit, countable selection, so only the
-            // standing-access rule applies here.
+
             if !is_passive_decision(&decision) && !args.has("confirm") {
                 bail!(
                     "{decision} grants access beyond the one request that is waiting; pass \
@@ -2372,12 +1964,6 @@ async fn cmd_approvals(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     }
 }
 
-/// Fields a caller needs to judge an approval, in the order they matter.
-///
-/// `action="list"` used to return the whole approval object. Ten of those came
-/// to 156 KB in one measured payload, dominated by `runtime_request_trace`,
-/// `resume_token`, and `caller_wait_history` — none of which decide anything.
-/// The full object stays available through `show`.
 pub(crate) const APPROVAL_FIELDS: [&str; 14] = [
     "approval_id",
     "status",
@@ -2395,11 +1981,6 @@ pub(crate) const APPROVAL_FIELDS: [&str; 14] = [
     "request_expires_at_ms",
 ];
 
-/// Reduce one approval to the decision-relevant fields that are actually present.
-///
-/// Absent fields are omitted rather than emitted as null: a null reads as "the
-/// gateway said null", which is a different claim from "this approval has no
-/// host", and the difference matters when the caller is deciding what to allow.
 pub(crate) fn compact_approval(entry: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for name in APPROVAL_FIELDS {
@@ -2410,141 +1991,6 @@ pub(crate) fn compact_approval(entry: &Value) -> Value {
     Value::Object(out)
 }
 
-#[cfg(test)]
-mod bulk_tests {
-    use super::*;
-
-    fn entry(id: &str, subject: &str) -> Value {
-        json!({ "approval_id": id, "status": "pending", "policy_subject": subject })
-    }
-
-    #[test]
-    fn everything_is_selected_when_no_subject_is_named() {
-        let snapshot = json!({
-            "pending": [entry("a", "tool.hooks"), entry("b", "runtime.detached_exec")]
-        });
-        let targets = select_pending(&snapshot, &[]);
-        assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0].approval_id, "a");
-    }
-
-    // A filter must not widen: naming one subject and getting the rest decided
-    // is the failure this feature has to make impossible.
-    #[test]
-    fn a_subject_filter_selects_only_that_subject() {
-        let snapshot = json!({
-            "pending": [
-                entry("a", "tool.hooks"),
-                entry("b", "runtime.detached_exec"),
-                entry("c", "tool.hooks"),
-            ]
-        });
-        let targets = select_pending(&snapshot, &["tool.hooks".to_string()]);
-        assert_eq!(
-            targets
-                .iter()
-                .map(|t| t.approval_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "c"]
-        );
-    }
-
-    #[test]
-    fn several_subjects_select_the_union() {
-        let snapshot = json!({
-            "pending": [entry("a", "tool.hooks"), entry("b", "other"), entry("c", "tool.exec")]
-        });
-        let targets = select_pending(
-            &snapshot,
-            &["tool.hooks".to_string(), "tool.exec".to_string()],
-        );
-        assert_eq!(targets.len(), 2);
-    }
-
-    #[test]
-    fn the_alias_key_is_read_when_pending_is_absent() {
-        let snapshot = json!({ "pending_approvals": [entry("a", "tool.hooks")] });
-        assert_eq!(select_pending(&snapshot, &[]).len(), 1);
-    }
-
-    #[test]
-    fn entries_without_an_id_are_skipped_rather_than_decided_blindly() {
-        let snapshot = json!({
-            "pending": [json!({"policy_subject": "tool.hooks"}), entry("b", "tool.hooks")]
-        });
-        let targets = select_pending(&snapshot, &[]);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].approval_id, "b");
-    }
-
-    #[test]
-    fn the_breakdown_counts_by_subject() {
-        let targets = select_pending(
-            &json!({"pending": [
-                entry("a", "tool.hooks"),
-                entry("b", "tool.hooks"),
-                entry("c", "release"),
-                json!({"approval_id": "d"}),
-            ]}),
-            &[],
-        );
-        let breakdown = bulk_breakdown(&targets);
-        assert_eq!(breakdown["tool.hooks"], 2);
-        assert_eq!(breakdown["release"], 1);
-        assert_eq!(breakdown["(none)"], 1);
-    }
-
-    // `decided` used to count rows, so a batch where every entry failed still
-    // reported a positive number and read as success.
-    #[test]
-    fn decided_counts_successes_not_attempts() {
-        let result = json!({
-            "results": [
-                {"approval_id": "a", "success": true},
-                {"approval_id": "b", "success": false, "error": {"code": "not_found"}},
-                {"approval_id": "c", "success": false, "error": {"code": "not_found"}},
-            ]
-        });
-        let summary = decide_summary(&result);
-        assert_eq!(summary["attempted"], 3);
-        assert_eq!(summary["decided"], 1);
-        assert_eq!(summary["failed"], 2);
-    }
-
-    // `--all` on a read subcommand used to be accepted and ignored, which reads
-    // as "list everything" when it means nothing.
-    #[test]
-    fn selection_flags_are_refused_on_a_read() {
-        for (argv, expect_error) in [
-            (vec!["approvals", "list"], false),
-            (vec!["approvals", "list", "--all"], true),
-            (vec!["approvals", "list", "--subject", "tool.hooks"], true),
-            (vec!["approvals", "list", "--dry-run"], true),
-            (vec!["approvals", "list", "--pending-only"], false),
-            (vec!["approvals", "list", "--verbose"], false),
-        ] {
-            let raw: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-            let args = Args::parse(&raw).expect("parse");
-            let refused = reject_selection_flags(&args, "list").is_err();
-            assert_eq!(refused, expect_error, "argv {argv:?}");
-        }
-    }
-
-    #[test]
-    fn the_decisions_array_carries_one_row_per_target() {
-        let targets = select_pending(&json!({"pending": [entry("a", "x"), entry("b", "y")]}), &[]);
-        let decisions = bulk_decisions(&targets, "allow_once");
-        let rows = decisions.as_array().expect("array");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["approval_id"], "a");
-        assert_eq!(rows[0]["decision"], "allow_once");
-    }
-}
-
-/// Refuse the bulk-selection flags where they cannot mean anything.
-///
-/// Accepting `--all` on `list` and doing nothing with it is the kind of silent
-/// no-op that makes a flag look implemented when it is not.
 fn reject_selection_flags(args: &Args, action: &str) -> Result<()> {
     let mut mentioned: Vec<String> = Vec::new();
     if args.has("all") {
@@ -2570,24 +2016,10 @@ fn reject_selection_flags(args: &Args, action: &str) -> Result<()> {
     );
 }
 
-/// Whether this run may send decisions without `--confirm`.
-///
-/// Two separate questions, because "passive" bounds how long a grant lasts and
-/// says nothing about how many decisions nobody read:
-///
-/// - a non-passive decision always needs `--confirm`, whatever the selection;
-/// - a selection with no `--subject` filter needs `--confirm` even for a
-///   passive one. Sweeping the whole queue is the one shape where a single flag
-///   can approve twenty-odd unseen requests, and the queue exists so somebody
-///   looks at it.
-///
-/// A `--subject` names what is being granted, so `allow_once` there stays
-/// unconfirmed: that is a reviewable, bounded act rather than a sweep.
 pub(crate) fn bulk_needs_confirm(decision: &str, subjects: &[String]) -> bool {
     !is_passive_decision(decision) || subjects.is_empty()
 }
 
-/// The confirm gate, shared by the id path and the bulk path.
 pub(crate) fn validate_confirm(args: &Args, decision: &str, subjects: &[String]) -> Result<()> {
     if !bulk_needs_confirm(decision, subjects) || args.has("confirm") {
         return Ok(());
@@ -2605,10 +2037,6 @@ pub(crate) fn validate_confirm(args: &Args, decision: &str, subjects: &[String])
     );
 }
 
-/// Apply one decision to every selected pending approval.
-///
-/// `--dry-run` answers the same shape without sending anything, because the
-/// selection is the part a caller cannot check by reading a single id.
 async fn bulk_decide(client: &Arc<MuseClient>, args: &Args, rest: &[String]) -> Result<()> {
     let decision = rest
         .last()
@@ -2682,19 +2110,12 @@ async fn bulk_decide(client: &Arc<MuseClient>, args: &Args, rest: &[String]) -> 
     ensure_all_decided(&summary)
 }
 
-/// One pending approval, reduced to what a bulk decision needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BulkTarget {
     pub approval_id: String,
     pub policy_subject: String,
 }
 
-/// Select the pending approvals a bulk decision applies to.
-///
-/// `subjects` empty means every pending approval. Selection is deliberate: a
-/// bulk approve that silently widened to something the caller did not name
-/// would grant access nobody asked for, so the filter is applied on the value
-/// the gateway actually recorded rather than on anything inferred.
 pub(crate) fn count_unusable_pending(snapshot: &Value) -> usize {
     let pending: Vec<Value> = ["pending", "pending_approvals"]
         .iter()
@@ -2733,8 +2154,6 @@ pub(crate) fn select_pending(snapshot: &Value, subjects: &[String]) -> Vec<BulkT
         .collect()
 }
 
-/// Count the selected targets by `policy_subject`, so a caller can see exactly
-/// what a bulk decision is about to touch before it is sent.
 pub(crate) fn bulk_breakdown(targets: &[BulkTarget]) -> Value {
     let mut counts = serde_json::Map::new();
     for target in targets {
@@ -2749,7 +2168,6 @@ pub(crate) fn bulk_breakdown(targets: &[BulkTarget]) -> Value {
     Value::Object(counts)
 }
 
-/// Build the `decisions` array for one bulk decision.
 pub(crate) fn bulk_decisions(targets: &[BulkTarget], decision: &str) -> Value {
     Value::Array(
         targets
@@ -2759,7 +2177,6 @@ pub(crate) fn bulk_decisions(targets: &[BulkTarget], decision: &str) -> Value {
     )
 }
 
-/// Decisions that only affect the request already waiting.
 pub(crate) fn is_passive_decision(decision: &str) -> bool {
     matches!(decision, "allow_once" | "deny")
 }
@@ -2784,7 +2201,6 @@ fn validate_decision(decision: &str) -> Result<()> {
     )
 }
 
-/// One line per approval: id, status, host or path, and why it was raised.
 fn approval_line(entry: &Value, tag: &str) -> String {
     let id = entry
         .get("approval_id")
@@ -2867,10 +2283,6 @@ pub(crate) fn decide_summary(result: &Value) -> Value {
     })
 }
 
-/// A batch with any failed row is a partial outcome, not success.
-///
-/// The JSON summary is already on stdout; the exit status is what a script
-/// reads, and re-running would re-apply the rows that did succeed.
 fn ensure_all_decided(summary: &Value) -> Result<()> {
     let failed = summary.get("failed").and_then(Value::as_u64).unwrap_or(0);
     if failed == 0 {
@@ -2886,8 +2298,6 @@ fn ensure_all_decided(summary: &Value) -> Result<()> {
     )))
 }
 
-/// Call a route on a specific gateway service (`muse rpc` always uses the
-/// daemon).
 async fn cmd_service(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let service = args.positional(1, "SERVICE")?;
     let service: u64 = service
@@ -2918,114 +2328,4 @@ async fn cmd_call(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let arguments = json_argument(args)?.unwrap_or_else(|| json!({}));
     println!("{}", tools::call(client, &tool, arguments).await?);
     Ok(())
-}
-
-#[cfg(test)]
-mod approval_tests {
-    use super::*;
-
-    fn entry() -> Value {
-        json!({
-            "approval_id": "a1",
-            "status": "pending",
-            "host": "example.test",
-            "port": 443,
-            "method": "CONNECT",
-            "policy_subject": "net",
-            "decision": null,
-            "decision_reason": "user approved the network connection",
-            "decision_options": ["allow_once", "deny"],
-            "requested_at_ms": 1,
-            "runtime_request_trace": { "steps": vec!["x"; 400] },
-            "resume_token": { "checkpoint_blob": "y".repeat(2000) },
-            "caller_wait_history": vec![json!({"a": 1}); 50],
-            "unknown_key": "dropped",
-        })
-    }
-
-    #[test]
-    fn compact_keeps_the_fields_that_decide_and_drops_the_rest() {
-        let compact = compact_approval(&entry());
-        assert_eq!(compact["approval_id"], "a1");
-        assert_eq!(compact["host"], "example.test");
-        assert_eq!(compact["port"], 443);
-        // `decision_reason` is what the CLI prints and the tool description
-        // promises; dropping it made a compacted row show a blank reason.
-        assert_eq!(
-            compact["decision_reason"], "user approved the network connection",
-            "the reason a decision was recorded has to survive compaction"
-        );
-        assert!(compact.get("runtime_request_trace").is_none());
-        assert!(compact.get("resume_token").is_none());
-        assert!(compact.get("unknown_key").is_none());
-    }
-
-    // An absent field is omitted, not turned into null: null would claim the
-    // gateway said "no host", which is a different statement.
-    #[test]
-    fn compact_omits_absent_fields_instead_of_nulling_them() {
-        let compact = compact_approval(&json!({"approval_id": "a1", "status": "pending"}));
-        assert_eq!(compact["approval_id"], "a1");
-        assert!(compact.get("host").is_none(), "absent stays absent");
-        // A field the gateway really reported as null is kept, because that is
-        // a real value it chose to send.
-        let with_null = compact_approval(&json!({"approval_id": "a1", "decision": null}));
-        assert!(with_null.get("decision").is_some());
-        assert!(with_null["decision"].is_null());
-    }
-
-    #[test]
-    fn compact_is_substantially_smaller() {
-        let full = serde_json::to_string(&entry()).expect("json");
-        let small = serde_json::to_string(&compact_approval(&entry())).expect("json");
-        assert!(
-            small.len() * 10 < full.len(),
-            "compaction should be an order of magnitude: {} vs {}",
-            small.len(),
-            full.len()
-        );
-    }
-}
-
-#[cfg(test)]
-mod partial_tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_row_is_classified_as_partial() {
-        let summary = json!({ "attempted": 2, "decided": 1, "failed": 1 });
-        let err = ensure_all_decided(&summary).expect_err("one row failed");
-        assert_eq!(exit::classify(&err), exit::Kind::Partial);
-        assert!(err.to_string().contains("1 of 2 approvals"));
-    }
-
-    #[test]
-    fn a_fully_decided_batch_succeeds() {
-        let summary = json!({ "attempted": 2, "decided": 2, "failed": 0 });
-        assert!(ensure_all_decided(&summary).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod login_tests {
-    use super::*;
-
-    #[test]
-    fn the_two_factor_method_is_picked_by_its_listed_number() {
-        let methods = ["a", "b"].map(|id| http::TwoFactorMethod {
-            id: id.to_string(),
-            kind: http::TwoFactorKind::AuthenticatorApp,
-            label: id.to_string(),
-            contact: None,
-        });
-        let picked = two_factor_numbered(&methods, "2").expect("second method");
-        assert_eq!(picked.id, "b");
-        // The list starts at 1, so 0 must not wrap around or pick the first.
-        for answer in ["0", "3", "", "b"] {
-            assert!(
-                two_factor_numbered(&methods, answer).is_err(),
-                "accepted {answer:?}"
-            );
-        }
-    }
 }

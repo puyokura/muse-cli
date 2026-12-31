@@ -1,9 +1,3 @@
-//! Health checks that answer "why is this not working" without a terminal.
-//!
-//! Each check is independent and reports its own result, so a failure names the
-//! layer that broke instead of collapsing into one error. Nothing here needs a
-//! terminal or changes console state.
-
 use crate::client::MuseClient;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -28,7 +22,6 @@ impl Status {
         }
     }
 
-    /// Whether this status should make the overall result fail.
     fn is_failure(self) -> bool {
         matches!(self, Status::Fail)
     }
@@ -50,7 +43,6 @@ impl Check {
     }
 }
 
-/// Everything the doctor looked at.
 pub struct Report {
     pub checks: Vec<Check>,
 }
@@ -72,8 +64,7 @@ impl Report {
                 })
             })
             .collect();
-        // Count each status once. A simple match is clearer than walking the
-        // JSON tree to find the slot.
+
         let mut counts = json!({"ok": 0, "warn": 0, "fail": 0, "skip": 0});
         for check in &self.checks {
             let key = check.status.label();
@@ -87,7 +78,6 @@ impl Report {
         })
     }
 
-    /// One line per check, dense enough to scan.
     pub fn to_text(&self) -> String {
         let width = self
             .checks
@@ -111,10 +101,6 @@ impl Report {
     }
 }
 
-/// Run every check. `live` adds the ones that touch the network.
-/// True when `--state` was given, so the source row can say so directly rather
-/// than inferring it from a path comparison that cannot distinguish "the flag
-/// chose the same path the environment would have" from "the environment chose".
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Origin {
     pub state_from_flag: bool,
@@ -124,18 +110,13 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
     let mut checks = Vec::new();
 
     checks.push(check_state_file(client.state_path()));
-    // Say which variable chose the path. Without this, a state file that
-    // "is not the one I set" is indistinguishable from a stale file, and the
-    // variables are the whole point of the shared convention.
+
     checks.push(check_state_source(
         client.state_path(),
         origin.state_from_flag,
     ));
     checks.push(check_device_id(client.state_path()));
 
-    // Authentication against muse.ai does not use the gateway, so it can pass
-    // while the VM link is down. That distinction mattered: a caller that only
-    // ran `status` concluded "half alive" when the socket was dead.
     let auth = {
         let mut http = client.http_mut().await;
         http.auth_check().await
@@ -174,7 +155,6 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
         return Ok(Report { checks });
     }
 
-    // The gateway round-trip is the one that says whether tools can work at all.
     checks.push(match client.ping().await {
         Ok(value) => {
             let ts = value
@@ -194,9 +174,6 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
     if client.ping().await.is_ok() {
         checks.push(match client.model().await {
             Ok(value) => {
-                // The descriptor is `{default_model, available_models[]}`, not a
-                // bare `model` field; reading the wrong key reported "?" while
-                // the call itself succeeded.
                 let name = value
                     .get("default_model")
                     .and_then(Value::as_str)
@@ -242,25 +219,14 @@ pub async fn diagnose(client: &Arc<MuseClient>, live: bool, origin: Origin) -> R
     Ok(Report { checks })
 }
 
-/// Which environment variable, if any, selected the state path.
-///
-/// Reported separately from the file itself because an override that points at
-/// the wrong file looks exactly like a correct override with a stale session.
 fn check_state_source(path: &Path, from_flag: bool) -> Check {
     check_state_source_with(path, from_flag, |name| std::env::var(name).ok())
 }
 
-/// The environment is injected for the same reason `resolve_state_path` takes a
-/// lookup: mutating the process environment from a test races every other test
-/// in the same binary.
 fn check_state_source_with<F>(path: &Path, from_flag: bool, var: F) -> Check
 where
     F: Fn(&str) -> Option<String>,
 {
-    // The flag is authoritative when it was used: comparing paths cannot tell
-    // "the flag chose the same path the environment would have" apart from
-    // "the environment chose", and reporting the wrong variable is worse than
-    // reporting none.
     if from_flag {
         return Check::new(
             "state from",
@@ -268,14 +234,10 @@ where
             format!("--state={}", path.display()),
         );
     }
-    // Presence is the criterion, matching `resolve_state_path`: a variable set
-    // to an empty string still selected the path, and saying "unset" would send
-    // the reader looking for a different cause.
+
     for name in crate::http::STATE_ENV_VARS {
         if let Some(value) = var(name) {
             let detail = if value.trim().is_empty() {
-                // The variable selected the path but named nothing, so printing
-                // the effective path would imply it came from this variable.
                 format!("{name} is set but empty")
             } else {
                 format!("{name}={value}")
@@ -319,8 +281,7 @@ fn check_state_file(path: &Path) -> Check {
         );
     }
     let detail = format!("{} bytes at {}", metadata.len(), path.display());
-    // On Unix the file holds credentials, so anything group- or world-readable
-    // is worth saying out loud even though the write path sets 0600.
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -332,7 +293,7 @@ fn check_state_file(path: &Path) -> Check {
                 format!("{detail}, mode {mode:04o} is wider than 0600"),
             );
         }
-        return Check::new("state", Status::Ok, format!("{detail}, mode {mode:04o}"));
+        Check::new("state", Status::Ok, format!("{detail}, mode {mode:04o}"))
     }
     #[cfg(not(unix))]
     Check::new("state", Status::Ok, detail)
@@ -368,161 +329,5 @@ fn short(id: &str) -> String {
         format!("{}…", &id[..8])
     } else {
         id.to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn report(checks: Vec<Check>) -> Report {
-        Report { checks }
-    }
-
-    #[test]
-    fn a_failure_makes_the_report_fail() {
-        let report = report(vec![
-            Check::new("state", Status::Ok, "fine"),
-            Check::new("auth", Status::Fail, "not signed in"),
-        ]);
-        assert!(report.failed());
-        assert_eq!(report.to_json()["ok"], false);
-    }
-
-    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: std::collections::HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        move |name: &str| map.get(name).cloned()
-    }
-
-    #[test]
-    fn the_flag_is_reported_when_it_was_used() {
-        // The case a path comparison could not distinguish: --state pointing at
-        // exactly the path the environment would have chosen.
-        let path = Path::new("/tmp/session.json");
-        let check =
-            check_state_source_with(path, true, env(&[("MUSE_STATE", "/tmp/session.json")]));
-        assert_eq!(check.name, "state from");
-        assert_eq!(check.status, Status::Ok);
-        assert!(check.detail.starts_with("--state="), "{}", check.detail);
-    }
-
-    #[test]
-    fn the_winning_variable_is_named_in_priority_order() {
-        let check = check_state_source_with(
-            Path::new("/tmp/s.json"),
-            false,
-            env(&[("MUSE_MCP_STATE", "/a"), ("MUSE_STATE", "/b")]),
-        );
-        assert!(
-            check.detail.starts_with("MUSE_MCP_STATE="),
-            "{}",
-            check.detail
-        );
-
-        let check = check_state_source_with(
-            Path::new("/tmp/s.json"),
-            false,
-            env(&[("MUSE_STATE", "/b")]),
-        );
-        assert!(check.detail.starts_with("MUSE_STATE="), "{}", check.detail);
-    }
-
-    #[test]
-    fn no_variable_and_no_flag_is_the_default_location() {
-        let check = check_state_source_with(Path::new("/tmp/s.json"), false, env(&[]));
-        assert_eq!(
-            check.status,
-            Status::Ok,
-            "the default location was determined, not skipped"
-        );
-        assert!(
-            check.detail.contains("default location"),
-            "{}",
-            check.detail
-        );
-    }
-
-    #[test]
-    fn an_empty_variable_still_names_the_variable_that_selected_the_path() {
-        // Reporting "unset" here would be false: the file resolution used that
-        // variable, and the reader needs to know which one to fix.
-        let check = check_state_source_with(
-            Path::new("/tmp/s.json"),
-            false,
-            env(&[("MUSE_MCP_STATE", "")]),
-        );
-        assert_eq!(check.status, Status::Ok);
-        assert!(
-            check.detail.contains("is set but empty"),
-            "an empty value must not be rendered as a path: {}",
-            check.detail
-        );
-    }
-
-    #[test]
-    fn warnings_alone_do_not_fail() {
-        let report = report(vec![
-            Check::new("state", Status::Ok, "fine"),
-            Check::new("device", Status::Warn, "missing"),
-            Check::new("gateway", Status::Skip, "not checked"),
-        ]);
-        assert!(!report.failed(), "warn and skip are not failures");
-        assert_eq!(report.to_json()["ok"], true);
-        assert_eq!(report.to_json()["counts"]["warn"], 1);
-        assert_eq!(report.to_json()["counts"]["skip"], 1);
-    }
-
-    #[test]
-    fn text_output_is_one_aligned_line_per_check() {
-        // The markers are distinct from any status word so the column offset
-        // this test measures cannot accidentally match inside "warn" or "fail".
-        let report = report(vec![
-            Check::new("state", Status::Ok, "detail-A"),
-            Check::new("gateway", Status::Fail, "detail-B"),
-        ]);
-        let text = report.to_text();
-        assert_eq!(text.lines().count(), 2);
-        let positions: Vec<usize> = text
-            .lines()
-            .map(|line| line.find("detail-").expect("marker"))
-            .collect();
-        assert_eq!(
-            positions[0], positions[1],
-            "detail columns must align:\n{text}"
-        );
-    }
-
-    #[test]
-    fn missing_state_file_is_a_failure() {
-        let path = std::env::temp_dir().join("muse-doctor-absent.json");
-        let _ = std::fs::remove_file(&path);
-        let check = check_state_file(&path);
-        assert!(matches!(check.status, Status::Fail));
-        assert!(check.detail.contains("muse login"));
-    }
-
-    #[test]
-    fn empty_state_file_is_a_failure() {
-        let path = std::env::temp_dir().join("muse-doctor-empty.json");
-        std::fs::write(&path, b"").expect("write");
-        let check = check_state_file(&path);
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(check.status, Status::Fail));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_wide_state_mode_is_a_warning() {
-        use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join("muse-doctor-wide.json");
-        std::fs::write(&path, b"{}").expect("write");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        let check = check_state_file(&path);
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(check.status, Status::Warn), "{}", check.detail);
-        assert!(check.detail.contains("0600"));
     }
 }

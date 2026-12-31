@@ -1,7 +1,3 @@
-//! Minimal Model Context Protocol server over stdio (JSON-RPC 2.0, newline
-//! delimited). Implements `initialize`, `tools/list` and `tools/call`, which is
-//! the subset every MCP client needs to drive these tools.
-
 use crate::client::MuseClient;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -11,10 +7,6 @@ use tokio::io::AsyncWriteExt;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Handshake text handed to every MCP client. It states the operating
-/// constraints a caller needs before it starts choosing tools, because a wrong
-/// first assumption here costs a wasted turn: which transport carries what,
-/// where credentials live, and which tools degrade to agent mediation.
 pub const MUSE_INSTRUCTIONS: &str = "\
 Muse (Meta personal agent, com.facebook.aura / Hatch) tools.
 
@@ -45,11 +37,6 @@ instead.
 Destructive calls (muse_rpc DELETE/PUT, muse_goals delete, muse_session_action delete) \
 need confirm=true. muse_fs_delete does not ask, and there is no restore route.";
 
-/// Serialised access to stdout.
-///
-/// Two writers exist: the read loop (immediate replies) and spawned tool
-/// tasks (slow ones). A JSON-RPC message must occupy one line, so writes are
-/// serialised rather than interleaved.
 type SharedWriter = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
 
 pub struct Server {
@@ -91,9 +78,8 @@ impl Server {
                 .unwrap_or_default();
             let params = request.get("params").cloned().unwrap_or(Value::Null);
 
-            if let Some(outcome) = self.dispatch(&method, params, &id, &stdout).await {
+            if let Some(outcome) = self.dispatch(method, params, &id, &stdout).await {
                 let Some(id) = id else {
-                    // Notification: no response is written.
                     continue;
                 };
                 let response = match outcome {
@@ -106,9 +92,6 @@ impl Server {
         Ok(())
     }
 
-    /// Run one request and return its outcome, or `None` when the request
-    /// needs no response on this loop (a notification, or a tool call that was
-    /// handed to a spawned task).
     async fn dispatch(
         &self,
         method: &str,
@@ -130,12 +113,6 @@ impl Server {
             "ping" => Some(Ok(json!({}))),
             "tools/list" => Some(Ok(json!({ "tools": crate::tools::definitions() }))),
             "tools/call" => {
-                // A tool turn can outlive any sensible client timeout: a relay
-                // waits for the assistant, muse_ask waits for an agent turn.
-                // Running it on this loop meant one hung call blocked every
-                // later call until the client gave up, so callers saw a
-                // timeout on tools that were never even started. Run it off
-                // the loop and let the client correlate by id.
                 let Some(id) = id.clone() else {
                     return Some(Err((-32600, "tools/call requires an id".to_string())));
                 };
@@ -156,7 +133,6 @@ impl Server {
     }
 }
 
-/// Run one tool and wrap the result in the MCP content envelope.
 async fn call_tool(client: &Arc<MuseClient>, params: Value) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
@@ -178,7 +154,6 @@ async fn call_tool(client: &Arc<MuseClient>, params: Value) -> Result<Value, (i6
     }
 }
 
-/// Write one JSON-RPC message as a single line.
 async fn write_line(stdout: &SharedWriter, line: &str) {
     let mut out = stdout.lock().await;
     let _ = out.write_all(line.as_bytes()).await;

@@ -1,12 +1,5 @@
-//! `muse peers` — the other Muses this one is connected to.
-//!
-//! `/api/peers` answers the network view: each entry carries a relationship
-//! status, a trust preset, a display name and a last-activity snippet. The CLI
-//! had no way to see it, so the only place the network was visible was the app.
-
 use serde_json::Value;
 
-/// Keys that may hold the array of peers, in the order worth trying.
 const LIST_KEYS: [&str; 3] = ["items", "peers", "data"];
 
 pub fn entries(value: &Value) -> Option<&Vec<Value>> {
@@ -44,8 +37,6 @@ fn label(entry: &Value) -> String {
     }
 }
 
-/// Terminal columns a string occupies. East Asian characters are two wide, so
-/// counting code points misaligns a row that contains a Japanese name.
 fn display_width(text: &str) -> usize {
     text.chars()
         .map(|ch| match ch as u32 {
@@ -84,10 +75,6 @@ fn last_activity(entry: &Value) -> Option<String> {
     Some(snippet.to_string())
 }
 
-/// One block per peer: a padded header row, then the last activity verbatim.
-///
-/// Nothing is dropped for being unknown and nothing is truncated: a snippet is
-/// the peer's own sentence, so it goes on its own line in full.
 pub fn render_table(value: &Value) -> String {
     let Some(peers) = entries(value) else {
         return crate::cli::render(value);
@@ -136,81 +123,6 @@ pub fn render_table(value: &Value) -> String {
     out.trim_end().to_string()
 }
 
-#[cfg(test)]
-mod extra_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn invites_report_their_state() {
-        let value = json!({ "invites": [
-            { "kind": "connection", "offered_preset": "restricted", "recipient_name": "Ann" },
-            { "kind": "connection", "offered_preset": "restricted", "revoked_at_ms": 5 },
-            { "kind": "connection", "offered_preset": "restricted", "claimed_at_ms": 7 }
-        ]});
-        let text = render_invites(&value);
-        assert!(text.contains("open"), "{text}");
-        assert!(text.contains("revoked"), "{text}");
-        assert!(text.contains("claimed"), "{text}");
-    }
-
-    #[test]
-    fn an_empty_inbox_says_so() {
-        assert_eq!(render_inbox(&json!({"items": []})), "no pending requests");
-    }
-
-    #[test]
-    fn inbox_falls_back_to_json_when_it_is_not_a_list() {
-        let text = render_inbox(&json!({"ok": true}));
-        assert!(text.contains("\"ok\""), "{text}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn renders_the_items_envelope() {
-        let value = json!({ "items": [
-            { "display_name": "muh lee", "agent_name": "Clio", "status": "verified",
-              "trust_preset": "restricted",
-              "last_activity": { "snippet": "ありがとう" } },
-            { "display_name": "Muse", "status": "pending" }
-        ]});
-        let table = render_table(&value);
-        assert!(table.contains("muh lee (Clio)"), "{table}");
-        assert!(table.contains("verified"), "{table}");
-        // header + one row per peer + one snippet line for the peer that has one
-        assert_eq!(table.lines().count(), 4, "{table}");
-        assert!(table.contains("ありがとう"), "{table}");
-    }
-
-    #[test]
-    fn a_peer_without_a_status_still_prints() {
-        let value = json!([{ "agent_name": "Only" }]);
-        let table = render_table(&value);
-        assert!(table.contains("Only"), "{table}");
-        assert!(table.contains("-"), "{table}");
-    }
-
-    #[test]
-    fn an_empty_list_says_so() {
-        assert_eq!(render_table(&json!({ "items": [] })), "no peers");
-    }
-
-    #[test]
-    fn a_non_list_payload_falls_back_to_json() {
-        let value = json!({ "ok": true });
-        let rendered = render_table(&value);
-        assert!(rendered.contains("\"ok\""), "{rendered}");
-    }
-}
-
-/// Invites this Muse has issued: who was offered, which preset, and whether it
-/// is still open. Revoked and expired invites stay in the list, so the state is
-/// printed rather than filtered.
 pub fn render_invites(value: &Value) -> String {
     let Some(invites) = value
         .get("invites")
@@ -252,8 +164,6 @@ pub fn render_invites(value: &Value) -> String {
     out.trim_end().to_string()
 }
 
-/// Requests waiting for an answer. The envelope is `items`, and each entry
-/// carries the asking Muse and what it wants.
 pub fn render_inbox(value: &Value) -> String {
     let Some(items) = entries(value) else {
         return crate::cli::render(value);

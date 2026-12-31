@@ -1,8 +1,3 @@
-//! MCP tool catalogue and dispatch.
-//!
-//! Tool outputs are always JSON text so a calling model can parse them without
-//! a second protocol layer.
-
 use crate::client::MuseClient;
 use crate::exit;
 use anyhow::{anyhow, bail, Result};
@@ -558,9 +553,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let code = required_str(&args, "otp_code")?;
             let mut http = client.http_mut().await;
             let confirmed = http.confirm_otp(&code).await?;
-            // This process keeps the cookies it loaded at startup and saves them
-            // after its next request, which would replace the new login. One
-            // message, because MCP shows only the outermost error.
+
             crate::http::require_two_factor_done(&confirmed).map_err(|err| {
                 exit::auth(format!(
                     "{err}; stop this MCP server first and start it again afterwards"
@@ -594,9 +587,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                 "list" => {
                     let snapshot = client.approvals().await?;
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-                    // Compact is the default: a list answer exists to be read,
-                    // and the full objects measured 156 KB for ten entries,
-                    // dominated by trace/checkpoint fields that decide nothing.
+
                     let verbose = args
                         .get("verbose")
                         .and_then(Value::as_bool)
@@ -655,9 +646,6 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     Ok(pretty(approval))
                 }
                 "decide" => {
-                    // Selecting the pending queue is the one bulk path that
-                    // needs the snapshot first, so it is handled before the id
-                    // parsing.
                     let bulk = args
                         .get("all_pending")
                         .and_then(Value::as_bool)
@@ -685,9 +673,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                                     .collect()
                             })
                             .unwrap_or_default();
-                        // The same rule the CLI applies: a sweep of the whole queue
-                        // needs confirm even for a passive decision, a named subject
-                        // does not.
+
                         if crate::bulk_needs_confirm(&decision, &subjects)
                             && !args
                                 .get("confirm")
@@ -751,15 +737,11 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         }
                         return Ok(pretty(summary));
                     }
-                    // A run of approvals (a page of network connections is
-                    // twenty-odd) has to go in ONE batch request. Calling this
-                    // once per id timed out at 45 s in practice.
+
                     let mut ids: Vec<String> = Vec::new();
                     match args.get("approval_ids") {
                         None => {}
-                        // A bare string is a caller mistake worth naming, not a
-                        // value to ignore: ignoring it would decide nothing and
-                        // still report success.
+
                         Some(Value::String(one)) => ids.push(one.clone()),
                         Some(Value::Array(list)) => {
                             for value in list {
@@ -776,9 +758,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     if let Some(single) = args.get("approval_id").and_then(Value::as_str) {
                         ids.push(single.to_string());
                     }
-                    // Trim and deduplicate: the same id twice in one batch
-                    // would be decided twice, and the second result overwrites
-                    // the first for no reason.
+
                     ids = ids
                         .into_iter()
                         .map(|id| id.trim().to_string())
@@ -872,9 +852,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
         }
         "muse_relay" => {
             let prompt = required_str(&args, "prompt")?;
-            // The server owns the header: it resolves the ids, refuses anything
-            // it cannot attribute, and prepends the block itself. Nothing here
-            // trusts the caller or the model to write one.
+
             let envelope = crate::relay::RelayEnvelope::resolve(
                 args.get("museSessionId").and_then(Value::as_str),
                 args.get("dshSessionId").and_then(Value::as_str),
@@ -904,8 +882,10 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     Some(&envelope.muse_session_id),
                     &attachments,
                     crate::client::AttachmentKind::File,
-                    std::time::Duration::from_secs(timeout.clamp(5, 1800)),
-                    std::time::Duration::from_secs(2),
+                    crate::client::WaitLimits {
+                        reply_timeout: std::time::Duration::from_secs(timeout.clamp(5, 1800)),
+                        poll_interval: std::time::Duration::from_secs(2),
+                    },
                     &headers,
                 )
                 .await;
@@ -1038,7 +1018,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                         "path": path,
                         "offset": offset,
                         "bytes": bytes.len(),
-                        "encoding": if encoding == "base64" || rendered.len() == 0 { "base64" } else { "utf8" },
+                        "encoding": if encoding == "base64" || rendered.is_empty() { "base64" } else { "utf8" },
                         "content": rendered,
                     })));
                 }
@@ -1294,7 +1274,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let outcome = client
                 .ask_and_wait(
                     &line,
-                    session_id.as_deref(),
+                    session_id,
                     &[],
                     crate::client::AttachmentKind::File,
                     std::time::Duration::from_secs(secs),
@@ -1414,8 +1394,7 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                     "unknown session action {other}; expected rename/pin/unpin/archive/unarchive/delete"
                 ),
             };
-            // pin / unpin / archive / unarchive / delete validate that the body
-            // echoes the route in a `method` field; rename does not.
+
             let mut body = json!({ "session_id": session_id });
             if action != "rename" {
                 body["method"] = json!(path);
@@ -1584,8 +1563,6 @@ fn guard_account_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verbs and routes that discard data. The generic RPC tool refuses them unless
-/// the caller states which record it means to remove.
 fn is_destructive(method: &str, path: &str) -> bool {
     let method = method.to_ascii_uppercase();
     if matches!(method.as_str(), "DELETE" | "PUT") {
@@ -1599,11 +1576,6 @@ fn is_destructive(method: &str, path: &str) -> bool {
             || path.contains("/revoke"))
 }
 
-/// Which attachment form the caller asked for.
-///
-/// `image` items are decoded for the model to look at; `file` items are stored
-/// and referenced. The default is image so an existing call that only sends a
-/// screenshot keeps working.
 fn attachment_kind(args: &Value) -> Result<crate::client::AttachmentKind> {
     use crate::client::AttachmentKind;
     match args.get("attachment_kind").and_then(Value::as_str) {
@@ -1620,8 +1592,6 @@ fn required_str(args: &Value, key: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("missing required argument `{key}`"))
 }
 
-/// Credentials must never reach the calling model's transcript. Any key whose
-/// name looks like a secret is replaced before the payload is serialized.
 fn redact(value: Value) -> Value {
     const SECRET_MARKERS: [&str; 8] = [
         "token",
@@ -1660,7 +1630,6 @@ fn pretty(value: Value) -> String {
     render_public(&value)
 }
 
-/// Serialize a payload for output with every credential-shaped field redacted.
 pub fn render_public(value: &Value) -> String {
     let value = redact(value.clone());
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
