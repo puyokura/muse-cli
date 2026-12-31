@@ -416,11 +416,36 @@ impl MuseClient {
         }
     }
 
+    pub(crate) async fn disconnect_if_same(&self, failed: &Arc<HatchConnection>) {
+        let dropped = {
+            let mut slot = self.connection.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, failed))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(connection) = dropped {
+            connection.close().await;
+            tracing::info!(
+                target: "muse_mcp::noise",
+                "closed the failed Hatch connection"
+            );
+        }
+    }
+
     async fn rpc(&self, method: &str, path: &str, params: Option<Value>) -> Result<Value> {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
-            match self.rpc_once(method, path, params.clone()).await {
+            let connection = self.connect().await?;
+            match self
+                .rpc_on_connection(&connection, method, path, params.clone())
+                .await
+            {
                 Ok(value) => return Ok(value),
                 Err(err) if looks_like_a_dead_socket(&err) && attempt < RECONNECT_ATTEMPTS => {
                     tracing::info!(
@@ -429,9 +454,13 @@ impl MuseClient {
                         attempt,
                         "socket died mid-request; dialling again"
                     );
-                    self.disconnect().await;
+                    self.disconnect_if_same(&connection).await;
                 }
-                Err(err) => return self.recover_and_retry(err, method, path, params).await,
+                Err(err) => {
+                    return self
+                        .recover_and_retry(err, method, path, params, &connection)
+                        .await
+                }
             }
         }
     }
@@ -442,6 +471,7 @@ impl MuseClient {
         method: &str,
         path: &str,
         params: Option<Value>,
+        failed: &Arc<HatchConnection>,
     ) -> Result<Value> {
         if !looks_like_auth_failure(&err) {
             return Err(err);
@@ -459,7 +489,7 @@ impl MuseClient {
                     target: "muse_mcp::auth",
                     "recovered an expired gateway credential via auth_check"
                 );
-                self.disconnect().await;
+                self.disconnect_if_same(failed).await;
                 self.rpc_once(method, path, params).await
             }
             Ok(false) => Err(exit::auth(format!(
@@ -473,6 +503,17 @@ impl MuseClient {
 
     async fn rpc_once(&self, method: &str, path: &str, params: Option<Value>) -> Result<Value> {
         let connection = self.connect().await?;
+        self.rpc_on_connection(&connection, method, path, params)
+            .await
+    }
+
+    async fn rpc_on_connection(
+        &self,
+        connection: &Arc<HatchConnection>,
+        method: &str,
+        path: &str,
+        params: Option<Value>,
+    ) -> Result<Value> {
         let response = connection
             .request(method, path, params, 0, RPC_TIMEOUT)
             .await?;
