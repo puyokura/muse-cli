@@ -179,6 +179,7 @@ fn fallback_candidate(history: &Value, sent_message_id: Option<&str>) -> Option<
 
 pub struct MuseClient {
     pub http: Mutex<MuseHttp>,
+    connect_lock: Mutex<()>,
     connection: Mutex<Option<Arc<HatchConnection>>>,
     bootstrap: Mutex<Option<Bootstrap>>,
     device_id: String,
@@ -265,6 +266,7 @@ impl MuseClient {
         let device_id = load_or_create_device_id(&state_path);
         Ok(Self {
             http: Mutex::new(http),
+            connect_lock: Mutex::new(()),
             connection: Mutex::new(None),
             bootstrap: Mutex::new(None),
             device_id,
@@ -281,6 +283,10 @@ impl MuseClient {
     }
 
     pub async fn connect(&self) -> Result<Arc<HatchConnection>> {
+        if let Some(existing) = self.reusable_cached().await {
+            return Ok(existing);
+        }
+        let _connect_guard = self.connect_lock.lock().await;
         if let Some(existing) = self.reusable_cached().await {
             return Ok(existing);
         }
