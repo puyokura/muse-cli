@@ -558,6 +558,12 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             let code = required_str(&args, "otp_code")?;
             let mut http = client.http_mut().await;
             let confirmed = http.confirm_otp(&code).await?;
+            // This process keeps the cookies it loaded at startup and saves them
+            // after its next request, which would replace the new login. One
+            // message, because MCP shows only the outermost error.
+            crate::http::require_two_factor_done(&confirmed).map_err(|err| {
+                anyhow!("{err}; stop this MCP server first and start it again afterwards")
+            })?;
             let saved = http.save_account().await.ok();
             let check = http.auth_check().await?;
             let ok = check.get("ok").and_then(Value::as_bool).unwrap_or(false);
