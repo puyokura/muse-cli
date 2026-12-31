@@ -94,10 +94,10 @@ struct Transport {
 impl Transport {
     fn seal(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
         let chunks = split_noise_payload(data).map_err(anyhow::Error::msg)?;
-        Ok(chunks
+        chunks
             .into_iter()
-            .map(|chunk| self.tx.seal(b"", &chunk))
-            .collect())
+            .map(|chunk| self.tx.seal(b"", &chunk).map_err(anyhow::Error::msg))
+            .collect()
     }
 
     fn open(&mut self, data: &[u8]) -> Result<Option<crate::wire::ServiceFrame>> {
@@ -289,7 +289,7 @@ impl HatchConnection {
         let (mut sink, mut source) = stream.split();
 
         let mut initiator = crate::noise::Initiator::new();
-        let message1 = initiator.write_message1();
+        let message1 = initiator.write_message1().map_err(anyhow::Error::msg)?;
         sink.send(Message::Binary(message1)).await?;
 
         let message2 = tokio::time::timeout(std::time::Duration::from_secs(20), source.next())
@@ -312,7 +312,8 @@ impl HatchConnection {
             .context("Noise message2 decryption failed")?;
         let message3 = initiator.write_message3().map_err(|err| anyhow!(err))?;
         sink.send(Message::Binary(message3)).await?;
-        let (tx, rx) = initiator.split();
+        let remote_static_present = initiator.remote_static().is_some();
+        let (tx, rx) = initiator.split().map_err(anyhow::Error::msg)?;
 
         let transport = Arc::new(Mutex::new(Transport {
             tx,
@@ -412,6 +413,7 @@ impl HatchConnection {
         tracing::debug!(
             target: "muse_mcp::noise",
             attestation_bytes = attestation.len(),
+            remote_static_present,
             "Noise XX handshake completed"
         );
 

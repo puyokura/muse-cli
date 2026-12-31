@@ -3,6 +3,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -46,6 +47,7 @@ fn nonce_bytes(counter: u64) -> [u8; 12] {
 
 pub struct CipherState {
     cipher: Option<Aes256Gcm>,
+    key: Option<[u8; 32]>,
     nonce: u64,
 }
 
@@ -53,6 +55,7 @@ impl CipherState {
     fn empty() -> Self {
         Self {
             cipher: None,
+            key: None,
             nonce: 0,
         }
     }
@@ -60,17 +63,21 @@ impl CipherState {
     fn with_key(key: &[u8; 32]) -> Self {
         Self {
             cipher: Some(Aes256Gcm::new_from_slice(key).expect("aes key")),
+            key: Some(*key),
             nonce: 0,
         }
     }
 
-    pub fn seal(&mut self, ad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    pub fn seal(&mut self, ad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         match self.cipher.as_ref() {
-            None => plaintext.to_vec(),
+            None => Ok(plaintext.to_vec()),
             Some(cipher) => {
                 let nonce = nonce_bytes(self.nonce);
-                self.nonce += 1;
-                cipher
+                let next_nonce = self
+                    .nonce
+                    .checked_add(1)
+                    .ok_or_else(|| "noise: nonce exhausted".to_string())?;
+                let encrypted = cipher
                     .encrypt(
                         Nonce::from_slice(&nonce),
                         Payload {
@@ -78,7 +85,9 @@ impl CipherState {
                             aad: ad,
                         },
                     )
-                    .expect("aes-gcm seal")
+                    .map_err(|_| "noise: AEAD encryption failed".to_string())?;
+                self.nonce = next_nonce;
+                Ok(encrypted)
             }
         }
     }
@@ -88,8 +97,11 @@ impl CipherState {
             None => Ok(ciphertext.to_vec()),
             Some(cipher) => {
                 let nonce = nonce_bytes(self.nonce);
-                self.nonce += 1;
-                cipher
+                let next_nonce = self
+                    .nonce
+                    .checked_add(1)
+                    .ok_or_else(|| "noise: nonce exhausted".to_string())?;
+                let decrypted = cipher
                     .decrypt(
                         Nonce::from_slice(&nonce),
                         Payload {
@@ -97,8 +109,19 @@ impl CipherState {
                             aad: ad,
                         },
                     )
-                    .map_err(|_| "noise: AEAD authentication failed".to_string())
+                    .map_err(|_| "noise: AEAD authentication failed".to_string())?;
+                self.nonce = next_nonce;
+                Ok(decrypted)
             }
+        }
+    }
+}
+
+impl Drop for CipherState {
+    fn drop(&mut self) {
+        self.cipher = None;
+        if let Some(mut key) = self.key.take() {
+            key.zeroize();
         }
     }
 }
@@ -139,11 +162,11 @@ impl SymmetricState {
         self.cipher = CipherState::with_key(&out[1]);
     }
 
-    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Vec<u8> {
+    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let ad = self.h;
-        let ct = self.cipher.seal(&ad, plaintext);
+        let ct = self.cipher.seal(&ad, plaintext)?;
         self.mix_hash(&ct);
-        ct
+        Ok(ct)
     }
 
     fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
@@ -162,11 +185,28 @@ impl SymmetricState {
     }
 }
 
+impl Drop for SymmetricState {
+    fn drop(&mut self) {
+        self.ck.zeroize();
+        self.h.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Initial,
+    SentMessage1,
+    ReadMessage2,
+    SentMessage3,
+    Split,
+}
+
 pub struct Initiator {
     symmetric: SymmetricState,
     ephemeral: Option<StaticSecret>,
     remote_ephemeral: Option<[u8; 32]>,
-    phase: u8,
+    remote_static: Option<[u8; 32]>,
+    phase: Phase,
 }
 
 impl Initiator {
@@ -175,7 +215,8 @@ impl Initiator {
             symmetric: SymmetricState::new(),
             ephemeral: None,
             remote_ephemeral: None,
-            phase: 1,
+            remote_static: None,
+            phase: Phase::Initial,
         }
     }
 
@@ -187,19 +228,25 @@ impl Initiator {
         Ok(*shared.as_bytes())
     }
 
-    pub fn write_message1(&mut self) -> Vec<u8> {
+    pub fn write_message1(&mut self) -> Result<Vec<u8>, String> {
+        if self.phase != Phase::Initial {
+            return Err("noise: message1 written out of order".to_string());
+        }
         let secret = StaticSecret::from(rand::random::<[u8; 32]>());
         let public = PublicKey::from(&secret);
         let mut message = public.as_bytes().to_vec();
         self.symmetric.mix_hash(public.as_bytes());
         let payload = random_nonce_payload();
-        message.extend_from_slice(&self.symmetric.encrypt_and_hash(&payload));
+        message.extend_from_slice(&self.symmetric.encrypt_and_hash(&payload)?);
         self.ephemeral = Some(secret);
-        self.phase = 2;
-        message
+        self.phase = Phase::SentMessage1;
+        Ok(message)
     }
 
     pub fn read_message2(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
+        if self.phase != Phase::SentMessage1 {
+            return Err("noise: message2 read out of order".to_string());
+        }
         if message.len() < 96 {
             return Err(format!(
                 "noise: message2 too short ({} bytes)",
@@ -227,25 +274,50 @@ impl Initiator {
 
         let payload = self.symmetric.decrypt_and_hash(&message[80..])?;
         self.remote_ephemeral = Some(remote);
-        self.phase = 3;
+        self.remote_static = Some(remote_static);
+        self.phase = Phase::ReadMessage2;
         Ok(payload)
     }
 
     pub fn write_message3(&mut self) -> Result<Vec<u8>, String> {
+        if self.phase != Phase::ReadMessage2 {
+            return Err("noise: message3 written out of order".to_string());
+        }
         let remote = self
             .remote_ephemeral
             .ok_or_else(|| "noise: missing responder ephemeral".to_string())?;
         let secret = StaticSecret::from(rand::random::<[u8; 32]>());
         let public = PublicKey::from(&secret);
-        let mut message = self.symmetric.encrypt_and_hash(public.as_bytes());
+        let mut message = self.symmetric.encrypt_and_hash(public.as_bytes())?;
         self.symmetric.mix_key(&Self::dh(&secret, &remote)?);
-        message.extend_from_slice(&self.symmetric.encrypt_and_hash(b""));
-        self.phase = 5;
+        message.extend_from_slice(&self.symmetric.encrypt_and_hash(b"")?);
+        self.phase = Phase::SentMessage3;
         Ok(message)
     }
 
-    pub fn split(&mut self) -> (CipherState, CipherState) {
-        self.symmetric.split()
+    pub fn split(&mut self) -> Result<(CipherState, CipherState), String> {
+        if self.phase != Phase::SentMessage3 {
+            return Err("noise: cannot split before handshake completes".to_string());
+        }
+        let states = self.symmetric.split();
+        self.phase = Phase::Split;
+        Ok(states)
+    }
+
+    pub fn remote_static(&self) -> Option<&[u8; 32]> {
+        self.remote_static.as_ref()
+    }
+}
+
+impl Drop for Initiator {
+    fn drop(&mut self) {
+        self.ephemeral = None;
+        if let Some(mut key) = self.remote_ephemeral.take() {
+            key.zeroize();
+        }
+        if let Some(mut key) = self.remote_static.take() {
+            key.zeroize();
+        }
     }
 }
 
