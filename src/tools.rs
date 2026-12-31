@@ -562,7 +562,9 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
             // after its next request, which would replace the new login. One
             // message, because MCP shows only the outermost error.
             crate::http::require_two_factor_done(&confirmed).map_err(|err| {
-                anyhow!("{err}; stop this MCP server first and start it again afterwards")
+                exit::auth(format!(
+                    "{err}; stop this MCP server first and start it again afterwards"
+                ))
             })?;
             let saved = http.save_account().await.ok();
             let check = http.auth_check().await?;

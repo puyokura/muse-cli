@@ -430,7 +430,9 @@ impl MuseHttp {
             .await?;
         let value = Self::expect_json(response, "muse confirm two-factor").await?;
         self.persist_cookies();
-        require_two_factor_done(&value)?;
+        require_two_factor_done(&value).map_err(|_| {
+            exit::auth("the second factor was not accepted; run `muse login <contact>` again")
+        })?;
         Ok(value)
     }
 
@@ -710,7 +712,9 @@ pub fn two_factor_methods(value: &Value) -> Result<Vec<TwoFactorMethod>> {
         })
         .collect();
     if methods.is_empty() {
-        bail!("two-factor login is supported only with an authenticator app or SMS");
+        return Err(exit::auth(
+            "two-factor login is supported only with an authenticator app or SMS",
+        ));
     }
     Ok(methods)
 }
@@ -721,7 +725,9 @@ pub fn two_factor_methods(value: &Value) -> Result<Vec<TwoFactorMethod>> {
 /// validate, and would be reported as the new login.
 pub fn require_two_factor_done(value: &Value) -> Result<()> {
     if registration_state(value) == Some("two_factor_required") {
-        bail!("the second factor is still pending; run `muse login <contact>` in a terminal");
+        return Err(exit::auth(
+            "the second factor is still pending; run `muse login <contact>` in a terminal",
+        ));
     }
     Ok(())
 }
@@ -988,12 +994,14 @@ mod tests {
         let step = two_factor_step(json!([
             { "method_type": "SECURITY_KEY", "method_id": "1", "label": "Key" }
         ]));
-        assert!(two_factor_methods(&step).is_err());
+        let err = two_factor_methods(&step).expect_err("unsupported method");
+        assert_eq!(exit::classify(&err), exit::Kind::Auth);
     }
 
     #[test]
     fn a_second_factor_still_pending_is_refused() {
-        assert!(require_two_factor_done(&two_factor_step(json!([]))).is_err());
+        let err = require_two_factor_done(&two_factor_step(json!([]))).expect_err("still pending");
+        assert_eq!(exit::classify(&err), exit::Kind::Auth);
     }
 
     #[test]

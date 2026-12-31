@@ -464,8 +464,8 @@ async fn resolve_thread(
 /// Ask on the terminal and return the trimmed answer.
 fn prompt(message: &str) -> Result<String> {
     use std::io::Write;
-    print!("{message}");
-    std::io::stdout().flush()?;
+    eprint!("{message}");
+    std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(answer.trim().to_string())
@@ -481,8 +481,8 @@ fn choose_two_factor(methods: &[http::TwoFactorMethod]) -> Result<&http::TwoFact
     }
     for (index, method) in methods.iter().enumerate() {
         match &method.contact {
-            Some(contact) => println!("{}. {} ({contact})", index + 1, method.label),
-            None => println!("{}. {}", index + 1, method.label),
+            Some(contact) => eprintln!("{}. {} ({contact})", index + 1, method.label),
+            None => eprintln!("{}. {}", index + 1, method.label),
         }
     }
     two_factor_numbered(methods, &prompt("Choose the two-factor method: ")?)
@@ -568,7 +568,9 @@ async fn cmd_login(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
             }))
         );
         if !signed_in {
-            bail!("the session did not validate after the login; run `muse login` again");
+            return Err(exit::auth(
+                "the session did not validate after the login; run `muse login` again",
+            ));
         }
         return Ok(());
     };
