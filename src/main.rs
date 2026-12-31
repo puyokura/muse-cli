@@ -1799,9 +1799,7 @@ async fn cmd_rpc(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let method = args.positional(1, "METHOD")?;
     let path = args.positional(2, "path")?;
     let params = json_argument(args)?;
-    let destructive = matches!(method.to_ascii_uppercase().as_str(), "DELETE" | "PUT")
-        || path.contains("/delete")
-        || path.contains("/remove");
+    let destructive = tools::is_destructive(&method, &path);
     if destructive && !args.has("confirm") {
         bail!("{method} {path} can destroy data; add --confirm");
     }
@@ -2306,6 +2304,9 @@ async fn cmd_service(client: &Arc<MuseClient>, args: &Args) -> Result<()> {
     let method = args.positional(2, "METHOD")?.to_ascii_uppercase();
     let path = args.positional(3, "path")?;
     let params = json_argument(args)?;
+    if tools::is_destructive(&method, &path) && !args.has("confirm") {
+        bail!("{method} {path} can destroy data; add --confirm");
+    }
     let value = client.raw_rpc_on(&method, &path, params, service).await?;
     println!("{}", cli::render(&value));
     Ok(())

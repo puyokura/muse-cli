@@ -262,14 +262,15 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "muse_fs_delete",
-            "description": "Delete a path inside the Muse VM workspace. The gateway has no restore route, so deletion is final. Use recursive=true only to remove a whole directory. Takes effect immediately and does not ask for confirmation.",
+            "description": "Delete a path inside the Muse VM workspace. The gateway has no restore route, so deletion is final. Use recursive=true only to remove a whole directory and pass confirm=true to confirm the deletion.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "recursive": { "type": "boolean", "description": "Delete directories recursively (default false)" }
+                    "recursive": { "type": "boolean", "description": "Delete directories recursively (default false)" },
+                    "confirm": { "type": "boolean", "description": "Required to confirm irreversible deletion" }
                 },
-                "required": ["path"],
+                "required": ["path", "confirm"],
                 "additionalProperties": false
             }
         }),
@@ -447,7 +448,7 @@ pub fn definitions() -> Vec<Value> {
                     "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
                     "path": { "type": "string", "description": "Gateway path beginning with '/' (query string allowed)" },
                     "params": { "type": "object", "description": "Query parameters for GET, JSON body otherwise" },
-                    "confirm": { "type": "boolean", "description": "Acknowledge destructive DELETE/PUT calls" }
+                    "confirm": { "type": "boolean", "description": "Acknowledge destructive DELETE/PUT/PATCH calls" }
                 },
                 "required": ["method", "path"],
                 "additionalProperties": false
@@ -1076,6 +1077,13 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
                 .get("recursive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let confirmed = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !confirmed {
+                bail!("deleting workspace files is irreversible; pass confirm=true");
+            }
             Ok(pretty(client.fs_delete(&path, recursive).await?))
         }
         "muse_fs_rename" => {
@@ -1557,23 +1565,38 @@ pub async fn call(client: &Arc<MuseClient>, name: &str, args: Value) -> Result<S
 }
 
 fn guard_account_path(path: &str) -> Result<()> {
-    if !path.starts_with("/hatch/") {
+    let path_part = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = percent_decode(path_part)
+        .ok_or_else(|| anyhow!("account path is not valid percent-encoded UTF-8: {path}"))?;
+    if !decoded.starts_with("/hatch/") {
         bail!("account endpoints live under /hatch/; got {path}");
+    }
+    if decoded.chars().any(|ch| ch.is_control() || ch == '\\') {
+        bail!("account endpoint path contains an invalid character: {path}");
+    }
+    if decoded
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        bail!("account endpoint path must not contain traversal segments: {path}");
     }
     Ok(())
 }
 
-fn is_destructive(method: &str, path: &str) -> bool {
+pub(crate) fn is_destructive(method: &str, path: &str) -> bool {
     let method = method.to_ascii_uppercase();
-    if matches!(method.as_str(), "DELETE" | "PUT") {
+    if matches!(method.as_str(), "DELETE" | "PUT" | "PATCH") {
         return true;
     }
-    method == "POST"
-        && (path.contains("/delete")
-            || path.contains("/remove")
-            || path.contains("/disconnect")
-            || path.contains("/unlink")
-            || path.contains("/revoke"))
+    if method != "POST" {
+        return false;
+    }
+    let path_part = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = percent_decode(path_part).unwrap_or_else(|| path_part.to_string());
+    let normalized = decoded.replace('\\', "/").to_ascii_lowercase();
+    ["/delete", "/remove", "/disconnect", "/unlink", "/revoke"]
+        .iter()
+        .any(|word| normalized.contains(word))
 }
 
 fn attachment_kind(args: &Value) -> Result<crate::client::AttachmentKind> {
@@ -1592,29 +1615,177 @@ fn required_str(args: &Value, key: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("missing required argument `{key}`"))
 }
 
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_digit(bytes[index + 1])?;
+            let low = hex_digit(bytes[index + 2])?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn key_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !current.is_empty() {
+            let previous_is_lower = index
+                .checked_sub(1)
+                .and_then(|previous| chars.get(previous))
+                .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+            let next_is_lower = chars
+                .get(index + 1)
+                .is_some_and(|ch| ch.is_ascii_lowercase());
+            let current_is_upper = current
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit());
+            if previous_is_lower || (next_is_lower && current_is_upper) {
+                words.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let words = key_words(key);
+    let secret_word = words.iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "cookie"
+                | "cookies"
+                | "csrf"
+                | "authorization"
+                | "passkey"
+                | "credential"
+                | "credentials"
+                | "apikey"
+                | "jwt"
+        )
+    });
+    let secret_pair = words.windows(2).any(|pair| {
+        matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            ("api", "key") | ("access", "key") | ("private", "key") | ("secret", "key")
+        )
+    });
+    let metadata = words.iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "count"
+                | "total"
+                | "used"
+                | "remaining"
+                | "limit"
+                | "usage"
+                | "balance"
+                | "length"
+                | "size"
+                | "type"
+                | "status"
+                | "enabled"
+                | "eligible"
+                | "expires"
+                | "expiry"
+                | "timestamp"
+        )
+    });
+    (secret_word || secret_pair) && !metadata
+}
+
+fn is_secret_query_key(key: &str) -> bool {
+    let decoded = percent_decode(key).unwrap_or_else(|| key.to_string());
+    if is_secret_key(&decoded) {
+        return true;
+    }
+    matches!(
+        decoded.to_ascii_lowercase().as_str(),
+        "code" | "sig" | "signature" | "key" | "auth" | "session" | "session_id"
+    )
+}
+
+fn redact_url_query(text: &str) -> String {
+    let Some(question) = text.find('?') else {
+        return text.to_string();
+    };
+    let (head, after_question) = text.split_at(question);
+    let after_question = &after_question[1..];
+    let (query, fragment) = match after_question.find('#') {
+        Some(index) => (&after_question[..index], &after_question[index..]),
+        None => (after_question, ""),
+    };
+    if query.is_empty() {
+        return text.to_string();
+    }
+    let mut changed = false;
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
+            if is_secret_query_key(key) {
+                changed = true;
+                format!("{key}=REDACTED")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return text.to_string();
+    }
+    format!("{head}?{}{fragment}", pairs.join("&"))
+}
+
+fn redact_secret_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => json!(format!("REDACTED ({} chars)", text.chars().count())),
+        _ => json!("REDACTED"),
+    }
+}
+
 fn redact(value: Value) -> Value {
-    const SECRET_MARKERS: [&str; 8] = [
-        "token",
-        "secret",
-        "password",
-        "cookie",
-        "csrf",
-        "authorization",
-        "passkey",
-        "credential",
-    ];
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
-                let lowered = key.to_ascii_lowercase();
-                if SECRET_MARKERS.iter().any(|marker| lowered.contains(marker)) && value.is_string()
-                {
-                    let rendered = value.as_str().unwrap_or_default();
-                    out.insert(
-                        key,
-                        json!(format!("REDACTED ({} chars)", rendered.chars().count())),
-                    );
+                if is_secret_key(&key) {
+                    out.insert(key, redact_secret_value(value));
                 } else {
                     out.insert(key, redact(value));
                 }
@@ -1622,6 +1793,7 @@ fn redact(value: Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.into_iter().map(redact).collect()),
+        Value::String(text) => Value::String(redact_url_query(&text)),
         other => other,
     }
 }
