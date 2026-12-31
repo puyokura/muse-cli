@@ -55,38 +55,91 @@ fn root_path() -> String {
 }
 
 impl SessionState {
-    pub fn load(path: &Path) -> Self {
+    pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => SessionState::default(),
+            Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+                exit::local(format!(
+                    "session file {} is not valid JSON: {err}",
+                    path.display()
+                ))
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SessionState::default()),
+            Err(err) => Err(exit::local(format!(
+                "cannot read session file {}: {err}",
+                path.display()
+            ))),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+                harden_parent(parent)?;
+            }
         }
         let raw = serde_json::to_string_pretty(self)
             .map_err(|err| exit::local(format!("cannot serialize session: {err}")))?;
 
-        let temp = path.with_extension("json.tmp");
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session.json");
+        let temp = path.with_file_name(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         write_private(&temp, &raw)?;
-        std::fs::rename(&temp, path)
-            .map_err(|err| exit::local(format!("cannot replace {}: {err}", path.display())))?;
+        if let Err(err) = std::fs::rename(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(exit::local(format!(
+                "cannot replace {}: {err}",
+                path.display()
+            )));
+        }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn harden_parent(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let text = path.to_string_lossy();
+    let normalized = text.trim_end_matches('/');
+    if normalized.is_empty()
+        || matches!(normalized, "/tmp" | "/var/tmp" | "/dev/shm")
+        || std::env::var_os("HOME").is_some_and(|home| Path::new(&home) == path)
+    {
+        return Ok(());
+    }
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    if permissions.mode() & 0o777 != 0o700 {
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn harden_parent(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
 fn write_private(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_mode(0o600);
+    file.set_permissions(permissions)?;
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     Ok(())
@@ -142,18 +195,24 @@ pub struct MuseHttp {
 impl MuseHttp {
     pub fn new(state_path: PathBuf) -> Result<Self> {
         let jar = Arc::new(Jar::default());
-        let state = SessionState::load(&state_path);
+        let state = SessionState::load(&state_path)?;
         for cookie in &state.cookies {
-            if let Ok(url) = reqwest::Url::parse(&format!(
-                "https://{}{}",
-                if cookie.domain.is_empty() {
-                    "muse.ai"
-                } else {
-                    cookie.domain.trim_start_matches('.')
-                },
-                cookie.path
-            )) {
-                jar.add_cookie_str(&format!("{}={}; Path=/", cookie.name, cookie.value), &url);
+            let domain = if cookie.domain.is_empty() {
+                "muse.ai"
+            } else {
+                cookie.domain.trim_start_matches('.')
+            };
+            let path = if cookie.path.is_empty() {
+                "/"
+            } else {
+                cookie.path.as_str()
+            };
+            if let Ok(url) = reqwest::Url::parse(&format!("https://{domain}{path}")) {
+                let mut raw = format!("{}={}; Path={path}", cookie.name, cookie.value);
+                if cookie.secure {
+                    raw.push_str("; Secure");
+                }
+                jar.add_cookie_str(&raw, &url);
             }
         }
         let client = Client::builder()
